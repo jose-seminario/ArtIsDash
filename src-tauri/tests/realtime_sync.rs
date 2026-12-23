@@ -81,7 +81,10 @@ fn ring_buffer_order_empty_full_wraparound_stereo_and_variable_chunks() {
         assert_eq!(r, rn);
         for i in 0..r {
             assert_eq!(rbuf[i * 2].to_bits(), (next_expected as f32).to_bits());
-            assert_eq!(rbuf[i * 2 + 1].to_bits(), (-(next_expected as f32)).to_bits());
+            assert_eq!(
+                rbuf[i * 2 + 1].to_bits(),
+                (-(next_expected as f32)).to_bits()
+            );
             next_expected += 1;
         }
     }
@@ -187,8 +190,14 @@ fn drift_simulation_converges_for_plus_minus_150_and_50_ppm_and_44k_to_48k() {
         .unwrap();
 
         assert_eq!(res.non_finite_output_samples, 0);
-        assert_eq!(res.telemetry.underruns, 0, "underrun en caso {in_sr}->{out_sr} {drift_ppm} ppm");
-        assert_eq!(res.telemetry.overruns, 0, "overrun en caso {in_sr}->{out_sr} {drift_ppm} ppm");
+        assert_eq!(
+            res.telemetry.underruns, 0,
+            "underrun en caso {in_sr}->{out_sr} {drift_ppm} ppm"
+        );
+        assert_eq!(
+            res.telemetry.overruns, 0,
+            "overrun en caso {in_sr}->{out_sr} {drift_ppm} ppm"
+        );
         assert!(res.telemetry.blocks_processed > 100);
         assert!(
             (res.steady_mean_occupancy_ratio - 0.50).abs() < 0.05,

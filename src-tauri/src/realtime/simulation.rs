@@ -43,7 +43,9 @@ pub struct DriftSimulationResult {
 }
 
 /// Ejecuta una simulacion determinista `Reloj Captura -> rtrb -> ASRC (rubato) + PI -> Reloj Render`.
-pub fn run_drift_simulation(cfg: DriftSimulationConfig) -> Result<DriftSimulationResult, AsrcError> {
+pub fn run_drift_simulation(
+    cfg: DriftSimulationConfig,
+) -> Result<DriftSimulationResult, AsrcError> {
     let (mut producer, mut consumer, metrics) =
         audio_ring_buffer(cfg.buffer_capacity_frames, cfg.channels)
             .ok_or(AsrcError::InvalidChunkSize(cfg.buffer_capacity_frames))?;
@@ -68,9 +70,9 @@ pub fn run_drift_simulation(cfg: DriftSimulationConfig) -> Result<DriftSimulatio
     let mut out_buf = vec![0.0_f32; cfg.output_chunk_frames * cfg.channels];
 
     // Prellenar buffer al nivel inicial solicitado.
-    let initial_frames =
-        ((cfg.buffer_capacity_frames as f64) * cfg.initial_fill_ratio.clamp(0.0, 1.0)).round()
-            as usize;
+    let initial_frames = ((cfg.buffer_capacity_frames as f64)
+        * cfg.initial_fill_ratio.clamp(0.0, 1.0))
+    .round() as usize;
     if initial_frames > 0 {
         fill_sine(
             &mut push_buf[..initial_frames * cfg.channels],

@@ -164,8 +164,8 @@ impl ClockDriftController {
 
         let max_rel = self.config.max_correction_ppm * 1e-6;
         let p = self.config.kp * error_s;
-        let tentative_i = (self.integrator + self.config.ki * error_s * safe_dt)
-            .clamp(-max_rel, max_rel);
+        let tentative_i =
+            (self.integrator + self.config.ki * error_s * safe_dt).clamp(-max_rel, max_rel);
         let raw_tentative = p + tentative_i;
 
         // Anti-windup condicional: no seguir integrando si la salida ya satura
@@ -187,8 +187,8 @@ impl ClockDriftController {
         } else {
             (1.0 - (-safe_dt / self.config.smoothing_tau_s).exp()).clamp(0.0, 1.0)
         };
-        let next_smoothed = (self.smoothed_rel + alpha * (clamped - self.smoothed_rel))
-            .clamp(-max_rel, max_rel);
+        let next_smoothed =
+            (self.smoothed_rel + alpha * (clamped - self.smoothed_rel)).clamp(-max_rel, max_rel);
         self.smoothed_rel = if next_smoothed.is_finite() {
             next_smoothed
         } else {

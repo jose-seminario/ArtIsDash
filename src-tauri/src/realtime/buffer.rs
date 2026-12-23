@@ -94,14 +94,20 @@ impl AudioRingProducer {
 
         if to_write_frames > 0 {
             let n_samples = to_write_frames * ch;
-            if let Ok(mut chunk) = self.producer.write_chunk(n_samples) {
-                let (first, second) = chunk.as_mut_slices();
-                let split = first.len();
-                first.copy_from_slice(&interleaved[..split]);
-                if !second.is_empty() {
-                    second.copy_from_slice(&interleaved[split..n_samples]);
+            let wrote = match self.producer.write_chunk(n_samples) {
+                Ok(mut chunk) => {
+                    let (first, second) = chunk.as_mut_slices();
+                    let split = first.len();
+                    first.copy_from_slice(&interleaved[..split]);
+                    if !second.is_empty() {
+                        second.copy_from_slice(&interleaved[split..n_samples]);
+                    }
+                    chunk.commit_all();
+                    true
                 }
-                chunk.commit_all();
+                Err(_) => false,
+            };
+            if wrote {
                 self.metrics
                     .frames_written
                     .fetch_add(to_write_frames as u64, Ordering::Relaxed);
@@ -167,14 +173,20 @@ impl AudioRingConsumer {
 
         if to_read_frames > 0 {
             let n_samples = to_read_frames * ch;
-            if let Ok(chunk) = self.consumer.read_chunk(n_samples) {
-                let (first, second) = chunk.as_slices();
-                let split = first.len();
-                out_interleaved[..split].copy_from_slice(first);
-                if !second.is_empty() {
-                    out_interleaved[split..n_samples].copy_from_slice(second);
+            let read_ok = match self.consumer.read_chunk(n_samples) {
+                Ok(chunk) => {
+                    let (first, second) = chunk.as_slices();
+                    let split = first.len();
+                    out_interleaved[..split].copy_from_slice(first);
+                    if !second.is_empty() {
+                        out_interleaved[split..n_samples].copy_from_slice(second);
+                    }
+                    chunk.commit_all();
+                    true
                 }
-                chunk.commit_all();
+                Err(_) => false,
+            };
+            if read_ok {
                 self.metrics
                     .frames_read
                     .fetch_add(to_read_frames as u64, Ordering::Relaxed);
