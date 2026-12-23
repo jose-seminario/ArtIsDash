@@ -114,7 +114,10 @@ impl RealtimeEngineState {
         matches!(
             (self, next),
             (Self::Stopped, Self::Starting)
-                | (Self::Starting, Self::Running | Self::Stopping | Self::Faulted)
+                | (
+                    Self::Starting,
+                    Self::Running | Self::Stopping | Self::Faulted
+                )
                 | (
                     Self::Running,
                     Self::Recovering | Self::Stopping | Self::Faulted
@@ -227,7 +230,9 @@ pub enum RealtimeError {
     #[error("frecuencias de muestreo incompatibles sin resampling: captura={capture_hz} Hz, salida={render_hz} Hz")]
     IncompatibleSampleRate { capture_hz: u32, render_hz: u32 },
 
-    #[error("canales incompatibles sin remapeo: captura={capture_channels}, salida={render_channels}")]
+    #[error(
+        "canales incompatibles sin remapeo: captura={capture_channels}, salida={render_channels}"
+    )]
     IncompatibleChannels {
         capture_channels: usize,
         render_channels: usize,

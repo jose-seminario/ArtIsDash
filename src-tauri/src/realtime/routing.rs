@@ -45,9 +45,7 @@ impl RoutingGuard {
         let render_id = match config.render_endpoint_id.as_deref() {
             Some(id) => validate_endpoint_id("render", id)?,
             None => {
-                return Err(RealtimeError::IncompleteConfig(
-                    "falta render_endpoint_id",
-                ));
+                return Err(RealtimeError::IncompleteConfig("falta render_endpoint_id"));
             }
         };
 

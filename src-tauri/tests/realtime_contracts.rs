@@ -46,8 +46,24 @@ fn base_loopback_config(cap: &str, ren: &str) -> RoutingConfig {
 
 #[test]
 fn loopback_a_to_b_valid_and_warns_when_isolation_unverified() {
-    let cap = ep("dev-a", "Sink A", EndpointDirection::Render, 48_000, 2, false, None);
-    let ren = ep("dev-b", "Headphones B", EndpointDirection::Render, 48_000, 2, false, None);
+    let cap = ep(
+        "dev-a",
+        "Sink A",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
+    let ren = ep(
+        "dev-b",
+        "Headphones B",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
     let cfg = base_loopback_config("dev-a", "dev-b");
 
     let validated = RoutingGuard::validate(&cfg, Some(&cap), Some(&ren)).unwrap();
@@ -78,7 +94,15 @@ fn loopback_a_to_b_valid_and_warns_when_isolation_unverified() {
 
 #[test]
 fn loopback_a_to_a_is_hard_blocked() {
-    let dev = ep("Dev-Same", "Headphones", EndpointDirection::Render, 48_000, 2, true, None);
+    let dev = ep(
+        "Dev-Same",
+        "Headphones",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        true,
+        None,
+    );
     let cfg = base_loopback_config("  dev-same ", "DEV-SAME");
     let err = RoutingGuard::validate(&cfg, Some(&dev), Some(&dev)).unwrap_err();
     assert!(matches!(err, RealtimeError::FeedbackLoopBlocked { .. }));
@@ -86,8 +110,24 @@ fn loopback_a_to_a_is_hard_blocked() {
 
 #[test]
 fn physical_input_allows_independent_output_without_loopback_block() {
-    let mic = ep("shared-id-space", "USB Mic", EndpointDirection::Capture, 48_000, 2, true, None);
-    let spk = ep("shared-id-space", "Headphones", EndpointDirection::Render, 48_000, 2, true, None);
+    let mic = ep(
+        "shared-id-space",
+        "USB Mic",
+        EndpointDirection::Capture,
+        48_000,
+        2,
+        true,
+        None,
+    );
+    let spk = ep(
+        "shared-id-space",
+        "Headphones",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        true,
+        None,
+    );
     let cfg = RoutingConfig {
         source_kind: CaptureSourceKind::PhysicalInput,
         capture_endpoint_id: Some("shared-id-space".to_string()),
@@ -107,8 +147,24 @@ fn physical_input_allows_independent_output_without_loopback_block() {
 
 #[test]
 fn rejects_empty_or_control_endpoint_ids() {
-    let cap = ep("dev-a", "Sink A", EndpointDirection::Render, 48_000, 2, false, Some(true));
-    let ren = ep("dev-b", "Out B", EndpointDirection::Render, 48_000, 2, false, None);
+    let cap = ep(
+        "dev-a",
+        "Sink A",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        Some(true),
+    );
+    let ren = ep(
+        "dev-b",
+        "Out B",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
 
     let empty_cap = base_loopback_config("   ", "dev-b");
     assert!(matches!(
@@ -125,8 +181,24 @@ fn rejects_empty_or_control_endpoint_ids() {
 
 #[test]
 fn rejects_invalid_formats_and_incomplete_configs() {
-    let cap = ep("dev-a", "Sink A", EndpointDirection::Render, 48_000, 2, false, Some(true));
-    let ren = ep("dev-b", "Out B", EndpointDirection::Render, 48_000, 2, false, None);
+    let cap = ep(
+        "dev-a",
+        "Sink A",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        Some(true),
+    );
+    let ren = ep(
+        "dev-b",
+        "Out B",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
 
     let mut bad_sr = base_loopback_config("dev-a", "dev-b");
     bad_sr.sample_rate = 0;
@@ -156,7 +228,15 @@ fn rejects_invalid_formats_and_incomplete_configs() {
         Err(RealtimeError::IncompleteConfig(_))
     ));
 
-    let wrong_dir = ep("dev-a", "Mic A", EndpointDirection::Capture, 48_000, 2, false, None);
+    let wrong_dir = ep(
+        "dev-a",
+        "Mic A",
+        EndpointDirection::Capture,
+        48_000,
+        2,
+        false,
+        None,
+    );
     assert!(matches!(
         RoutingGuard::validate(
             &base_loopback_config("dev-a", "dev-b"),
@@ -195,7 +275,15 @@ fn detects_incompatible_rates_and_channels_versus_warnings() {
         false,
         Some(true),
     );
-    let ren = ep("dev-b", "Out B 48k 2ch", EndpointDirection::Render, 48_000, 2, false, None);
+    let ren = ep(
+        "dev-b",
+        "Out B 48k 2ch",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
 
     // Sin permisos de conversion -> error bloqueante.
     let strict = base_loopback_config("dev-a", "dev-b");
@@ -245,7 +333,15 @@ fn process_loopback_and_default_endpoint_warn_double_audio() {
         true,
         Some(false),
     );
-    let ren = ep("dev-b", "Headphones B", EndpointDirection::Render, 48_000, 2, false, None);
+    let ren = ep(
+        "dev-b",
+        "Headphones B",
+        EndpointDirection::Render,
+        48_000,
+        2,
+        false,
+        None,
+    );
     let validated = RoutingGuard::validate(
         &base_loopback_config("dev-def", "dev-b"),
         Some(&default_cap),
@@ -287,13 +383,22 @@ fn process_loopback_and_default_endpoint_warn_double_audio() {
 #[test]
 fn state_machine_transitions_and_default_telemetry() {
     let s0 = RealtimeEngineState::Stopped;
-    assert_eq!(s0.transition(RealtimeEngineState::Starting), Ok(RealtimeEngineState::Starting));
+    assert_eq!(
+        s0.transition(RealtimeEngineState::Starting),
+        Ok(RealtimeEngineState::Starting)
+    );
     assert!(s0.transition(RealtimeEngineState::Running).is_err());
     assert!(s0.transition(RealtimeEngineState::Recovering).is_err());
 
     let s1 = RealtimeEngineState::Starting;
-    assert_eq!(s1.transition(RealtimeEngineState::Running), Ok(RealtimeEngineState::Running));
-    assert_eq!(s1.transition(RealtimeEngineState::Faulted), Ok(RealtimeEngineState::Faulted));
+    assert_eq!(
+        s1.transition(RealtimeEngineState::Running),
+        Ok(RealtimeEngineState::Running)
+    );
+    assert_eq!(
+        s1.transition(RealtimeEngineState::Faulted),
+        Ok(RealtimeEngineState::Faulted)
+    );
     assert!(s1.transition(RealtimeEngineState::Recovering).is_err());
 
     let s2 = RealtimeEngineState::Running;
@@ -301,21 +406,39 @@ fn state_machine_transitions_and_default_telemetry() {
         s2.transition(RealtimeEngineState::Recovering),
         Ok(RealtimeEngineState::Recovering)
     );
-    assert_eq!(s2.transition(RealtimeEngineState::Stopping), Ok(RealtimeEngineState::Stopping));
+    assert_eq!(
+        s2.transition(RealtimeEngineState::Stopping),
+        Ok(RealtimeEngineState::Stopping)
+    );
     assert!(s2.transition(RealtimeEngineState::Starting).is_err());
 
     let s3 = RealtimeEngineState::Recovering;
-    assert_eq!(s3.transition(RealtimeEngineState::Running), Ok(RealtimeEngineState::Running));
-    assert_eq!(s3.transition(RealtimeEngineState::Stopping), Ok(RealtimeEngineState::Stopping));
+    assert_eq!(
+        s3.transition(RealtimeEngineState::Running),
+        Ok(RealtimeEngineState::Running)
+    );
+    assert_eq!(
+        s3.transition(RealtimeEngineState::Stopping),
+        Ok(RealtimeEngineState::Stopping)
+    );
     assert!(s3.transition(RealtimeEngineState::Stopped).is_err());
 
     let s4 = RealtimeEngineState::Stopping;
-    assert_eq!(s4.transition(RealtimeEngineState::Stopped), Ok(RealtimeEngineState::Stopped));
+    assert_eq!(
+        s4.transition(RealtimeEngineState::Stopped),
+        Ok(RealtimeEngineState::Stopped)
+    );
     assert!(s4.transition(RealtimeEngineState::Running).is_err());
 
     let s5 = RealtimeEngineState::Faulted;
-    assert_eq!(s5.transition(RealtimeEngineState::Stopped), Ok(RealtimeEngineState::Stopped));
-    assert_eq!(s5.transition(RealtimeEngineState::Starting), Ok(RealtimeEngineState::Starting));
+    assert_eq!(
+        s5.transition(RealtimeEngineState::Stopped),
+        Ok(RealtimeEngineState::Stopped)
+    );
+    assert_eq!(
+        s5.transition(RealtimeEngineState::Starting),
+        Ok(RealtimeEngineState::Starting)
+    );
     assert!(s5.transition(RealtimeEngineState::Running).is_err());
 
     let tel = RealtimeTelemetry::default();
