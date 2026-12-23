@@ -23,13 +23,12 @@ pub fn list_output_devices(
 }
 
 #[tauri::command]
-pub async fn load_wav(
-    path: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<WavInfo, AppError> {
+pub async fn load_wav(path: String, state: State<'_, Arc<AppState>>) -> Result<WavInfo, AppError> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
-        return Err(AppError::InvalidParameter("ruta de archivo vacia".to_string()));
+        return Err(AppError::InvalidParameter(
+            "ruta de archivo vacia".to_string(),
+        ));
     }
     let app = Arc::clone(state.inner());
     let path_buf = PathBuf::from(trimmed);
@@ -96,7 +95,9 @@ pub async fn export_processed_wav(
 ) -> Result<ExportResult, AppError> {
     let trimmed = output_path.trim();
     if trimmed.is_empty() {
-        return Err(AppError::InvalidParameter("ruta de exportacion vacia".to_string()));
+        return Err(AppError::InvalidParameter(
+            "ruta de exportacion vacia".to_string(),
+        ));
     }
     let app = Arc::clone(state.inner());
     let path_buf = PathBuf::from(trimmed);

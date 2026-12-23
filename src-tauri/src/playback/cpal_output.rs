@@ -125,13 +125,8 @@ fn run_worker(shared: Arc<PlaybackShared>, rx: Receiver<WorkerCmd>) {
                 wav_ch,
                 reply,
             } => {
-                let res = start_or_reuse(
-                    &mut active,
-                    &shared,
-                    device_name.as_deref(),
-                    wav_sr,
-                    wav_ch,
-                );
+                let res =
+                    start_or_reuse(&mut active, &shared, device_name.as_deref(), wav_sr, wav_ch);
                 let _ = reply.send(res);
             }
             WorkerCmd::Pause => {
@@ -171,13 +166,8 @@ fn start_or_reuse(
     let out_ch = usize::from(config.channels);
     let out_sr = config.sample_rate.0;
 
-    let conversion = ConversionInfo::compute(
-        wav_sr,
-        wav_ch,
-        out_sr,
-        out_ch,
-        format!("{sample_format:?}"),
-    );
+    let conversion =
+        ConversionInfo::compute(wav_sr, wav_ch, out_sr, out_ch, format!("{sample_format:?}"));
 
     let err_shared = Arc::clone(shared);
     let err_fn = move |_err: cpal::StreamError| {
@@ -277,9 +267,9 @@ fn find_device(device_name: Option<&str>) -> Result<(Device, String), AppError> 
             "dispositivo de salida no encontrado: {target}"
         )));
     }
-    let device = host
-        .default_output_device()
-        .ok_or_else(|| AppError::Playback("no hay dispositivo de salida por defecto".to_string()))?;
+    let device = host.default_output_device().ok_or_else(|| {
+        AppError::Playback("no hay dispositivo de salida por defecto".to_string())
+    })?;
     let name = device
         .name()
         .unwrap_or_else(|_| "Default Output".to_string());

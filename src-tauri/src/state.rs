@@ -173,7 +173,11 @@ impl AppState {
         path: Option<String>,
         buffer: WavBuffer,
     ) -> Result<WavInfo, AppError> {
-        let frames = buffer.samples.len().checked_div(buffer.channels).unwrap_or(0);
+        let frames = buffer
+            .samples
+            .len()
+            .checked_div(buffer.channels)
+            .unwrap_or(0);
         if frames == 0 {
             return Err(AppError::InvalidParameter(
                 "el archivo WAV no contiene muestras".to_string(),
@@ -253,7 +257,10 @@ impl AppState {
 
         let params = match override_params {
             Some(p) => self.update_params(p),
-            None => self.params.load().sanitized(f64::from(input_buf.sample_rate)),
+            None => self
+                .params
+                .load()
+                .sanitized(f64::from(input_buf.sample_rate)),
         };
 
         let target_fmt = output_format.unwrap_or(input_buf.format);
