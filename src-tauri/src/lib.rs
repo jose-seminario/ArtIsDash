@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod playback;
 pub mod portable;
+pub mod realtime;
 pub mod state;
 
 use portable::StoragePaths;
