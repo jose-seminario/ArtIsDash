@@ -240,11 +240,7 @@ pub fn process_wav_buffer(
     };
 
     let (_, encoded_clipped) = write_wav_bytes(&out_buf, output_format)?;
-    let frames = if input.channels > 0 {
-        input.samples.len() / input.channels
-    } else {
-        0
-    };
+    let frames = input.samples.len().checked_div(input.channels).unwrap_or(0);
 
     let comparison = WavComparisonReport {
         sample_rate: input.sample_rate,

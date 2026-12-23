@@ -43,7 +43,7 @@ impl DspEngine {
     /// Preasigna todos los estados de canal y buffers internos para evitar
     /// asignaciones dinamicas dentro de `process_interleaved`.
     pub fn new(sample_rate: u32, channels: usize, params: DspParams) -> Result<Self, DspError> {
-        if sample_rate < 8000 || sample_rate > 384_000 {
+        if !(8000..=384_000).contains(&sample_rate) {
             return Err(DspError::InvalidSampleRate(sample_rate));
         }
         if channels == 0 || channels > 16 {
