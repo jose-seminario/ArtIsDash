@@ -1,0 +1,56 @@
+name: Release Windows (Tauri 2)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Package Windows Release (Unsigned)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Tauri 2 app files exist
+        shell: pwsh
+        run: |
+          if (-not ((Test-Path "package.json") -and (Test-Path "src-tauri/Cargo.toml") -and (Test-Path "src-tauri/tauri.conf.json"))) {
+            throw "Falta la aplicacion Tauri 2 (src-tauri/ o package.json). No se puede empaquetar un release todavia."
+          }
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      # No se incluyen certificados privados ni claves en el repositorio.
+      # El release se crea como borrador para revision manual antes de publicar.
+      - name: Build and draft GitHub Release
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "ArtIsDash ${{ github.ref_name }}"
+          releaseBody: "Artefactos Windows 11 x64 compilados remotamente en GitHub Actions (sin firma digital comercial)."
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc

@@ -1,0 +1,36 @@
+# Build outputs
+target/
+dist/
+out/
+src-tauri/target/
+
+# Node / frontend
+node_modules/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Generated audio artifacts / local captures
+*.out.wav
+*.processed.wav
+tmp/
+scratch/
+
+# Secrets, signing material, local env (NEVER commit)
+.env
+.env.*
+*.p12
+*.pfx
+*.key
+*.pem
+*.crt
+tauri.signing.key
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.log

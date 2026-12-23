@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust-dsp-checks:
+    name: Rust DSP (Windows MSVC)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Lint with Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run automated tests
+        shell: pwsh
+        run: |
+          if (Test-Path "Cargo.lock") {
+            cargo test --workspace --locked --verbose
+          } else {
+            cargo test --workspace --verbose
+          }
+
+      - name: Build release library
+        run: cargo build -p artisdash-dsp --release --target x86_64-pc-windows-msvc
+
+  frontend-checks:
+    name: Frontend Typecheck & Build
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check whether frontend package.json exists
+        id: check_pkg
+        shell: pwsh
+        run: |
+          if (Test-Path "package.json") {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "package.json aun no existe (previsto para Etapa 6)."
+          }
+
+      - name: Setup Node.js LTS
+        if: steps.check_pkg.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install frontend dependencies
+        if: steps.check_pkg.outputs.exists == 'true'
+        run: npm ci
+
+      - name: TypeScript check
+        if: steps.check_pkg.outputs.exists == 'true'
+        run: npm run typecheck
+
+      - name: Build frontend
+        if: steps.check_pkg.outputs.exists == 'true'
+        run: npm run build
