@@ -343,7 +343,12 @@ fn limiter_scales_gr_by_level_preserves_stereo_balance_and_handles_lookahead() {
 
 #[test]
 fn true_peak_differs_from_sample_peak_on_intersample_sine() {
-    let signal = generate_signal(TestSignal::InterSamplePeakSine { amplitude: 1.0 }, SR, 2, 4096);
+    let signal = generate_signal(
+        TestSignal::InterSamplePeakSine { amplitude: 1.0 },
+        SR,
+        2,
+        4096,
+    );
     let metrics = measure_interleaved(&signal, 2);
 
     // Pico de muestra ~ 1/sqrt(2) (-3.01 dBFS), true peak estimado ~ 1.0 (0 dBFS).
@@ -473,7 +478,9 @@ fn numerical_stability_against_nan_inf_denormals_silence_and_extremes() {
 
 #[test]
 fn clipping_detection_counts_exact_samples() {
-    let samples = vec![0.5_f32, 1.0, 1.2, -1.0, -1.5, 0.99, 0.0, 1.0001, -0.9999, -2.0];
+    let samples = vec![
+        0.5_f32, 1.0, 1.2, -1.0, -1.5, 0.99, 0.0, 1.0001, -0.9999, -2.0,
+    ];
     let m = measure_interleaved(&samples, 2);
     // >= 1.0: 1.0, 1.2, -1.0, -1.5, 1.0001, -2.0 => 6 muestras exactas.
     assert_eq!(m.clipping_samples, 6);

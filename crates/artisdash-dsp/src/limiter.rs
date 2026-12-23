@@ -58,7 +58,8 @@ impl PeakLimiter {
         self.ceiling_lin = db_to_linear_f64(f64::from(p.ceiling_db));
         self.attack_coeff = time_coeff(f64::from(p.attack_ms), self.sample_rate);
         self.release_coeff = time_coeff(f64::from(p.release_ms), self.sample_rate);
-        let desired_frames = (f64::from(p.lookahead_ms) * 0.001 * self.sample_rate).round() as usize;
+        let desired_frames =
+            (f64::from(p.lookahead_ms) * 0.001 * self.sample_rate).round() as usize;
         self.lookahead_frames = desired_frames.min(self.max_lookahead_frames);
     }
 
@@ -140,8 +141,7 @@ impl PeakLimiter {
                     self.attack_coeff * self.gain + (1.0 - self.attack_coeff) * required_gain;
             }
         } else {
-            self.gain =
-                self.release_coeff * self.gain + (1.0 - self.release_coeff) * required_gain;
+            self.gain = self.release_coeff * self.gain + (1.0 - self.release_coeff) * required_gain;
             if self.gain > 1.0 {
                 self.gain = 1.0;
             }

@@ -68,8 +68,7 @@ impl TruePeakEstimator {
                 // Ventana Blackman centrada sobre el filtro total de 48 taps.
                 let pos = ((k * TRUE_PEAK_PHASES + (TRUE_PEAK_PHASES - 1 - phase)) as f64)
                     / (total - 1.0);
-                let window =
-                    0.42 - 0.5 * (2.0 * PI * pos).cos() + 0.08 * (4.0 * PI * pos).cos();
+                let window = 0.42 - 0.5 * (2.0 * PI * pos).cos() + 0.08 * (4.0 * PI * pos).cos();
                 *tap = sinc * window;
                 sum += *tap;
             }
