@@ -127,7 +127,7 @@ fn playback_explicit_resampling_and_multichannel_mapping() {
     }
 
     // Estereo -> 5.1 (6 ch): L/R se preservan y canales extra quedan en silencio.
-    let stereo = vec![0.4_f32, -0.3_f32].repeat(64);
+    let stereo = [0.4_f32, -0.3_f32].repeat(64);
     shared.set_buffers(Some(Arc::new(PlaybackBuffers {
         sample_rate: 48_000,
         channels: 2,
@@ -145,7 +145,7 @@ fn playback_explicit_resampling_and_multichannel_mapping() {
     }
 
     // 4ch -> Estereo (downmix determinista): L = avg(ch0, ch2), R = avg(ch1, ch3).
-    let quad = vec![0.8_f32, 0.2_f32, 0.4_f32, 0.6_f32].repeat(32);
+    let quad = [0.8_f32, 0.2_f32, 0.4_f32, 0.6_f32].repeat(32);
     shared.set_buffers(Some(Arc::new(PlaybackBuffers {
         sample_rate: 48_000,
         channels: 4,
