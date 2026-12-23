@@ -319,7 +319,7 @@ impl AppState {
         let count = points.unwrap_or(96).clamp(16, 256);
 
         let min_f = 20.0_f64;
-        let max_f = (sr_f * 0.45).min(20_000.0).max(100.0);
+        let max_f = (sr_f * 0.45).clamp(100.0, 20_000.0);
         let log_min = min_f.ln();
         let log_max = max_f.ln();
 
