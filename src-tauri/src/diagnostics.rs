@@ -152,7 +152,9 @@ pub fn build_checks(
             id: "audio".to_string(),
             label: "Dispositivos de salida de audio (CPAL)".to_string(),
             status: CheckStatus::Ok,
-            detail: format!("{audio_output_count} dispositivo(s) detectado(s). Principal: {def_txt}."),
+            detail: format!(
+                "{audio_output_count} dispositivo(s) detectado(s). Principal: {def_txt}."
+            ),
             official_url: None,
         }
     };

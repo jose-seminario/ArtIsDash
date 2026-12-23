@@ -357,9 +357,18 @@ fn portable_and_installed_storage_paths_resolve_correctly() {
     std::fs::create_dir_all(&installed_exe_dir).unwrap();
     let installed = StoragePaths::resolve_from(&installed_exe_dir, Some(&local_app_data));
     assert_eq!(installed.mode, StorageMode::Installed);
-    assert_eq!(installed.data_dir, local_app_data.join("ArtIsDash").join("Data"));
-    assert_eq!(installed.profiles_dir, local_app_data.join("ArtIsDash").join("Profiles"));
-    assert_eq!(installed.webview_data_dir, installed.data_dir.join("EBWebView"));
+    assert_eq!(
+        installed.data_dir,
+        local_app_data.join("ArtIsDash").join("Data")
+    );
+    assert_eq!(
+        installed.profiles_dir,
+        local_app_data.join("ArtIsDash").join("Profiles")
+    );
+    assert_eq!(
+        installed.webview_data_dir,
+        installed.data_dir.join("EBWebView")
+    );
 
     // 2. Con archivo marcador `portable.flag` -> modo Portable junto al exe.
     let portable_flag_dir = root.join("PortableFlag");
@@ -369,7 +378,10 @@ fn portable_and_installed_storage_paths_resolve_correctly() {
     assert_eq!(portable_a.mode, StorageMode::Portable);
     assert_eq!(portable_a.data_dir, portable_flag_dir.join("Data"));
     assert_eq!(portable_a.profiles_dir, portable_flag_dir.join("Profiles"));
-    assert_eq!(portable_a.webview_data_dir, portable_flag_dir.join("Data").join("EBWebView"));
+    assert_eq!(
+        portable_a.webview_data_dir,
+        portable_flag_dir.join("Data").join("EBWebView")
+    );
     portable_a.ensure_directories().unwrap();
     assert!(StoragePaths::is_dir_writable(&portable_a.data_dir));
     assert!(StoragePaths::is_dir_writable(&portable_a.profiles_dir));
@@ -390,15 +402,7 @@ fn diagnostics_report_marks_missing_components_with_official_urls() {
     let storage = StoragePaths::resolve_from(&root, Some(&root.join("LocalAppData")));
 
     let missing_checks = build_checks(
-        "windows",
-        "x86_64",
-        &storage,
-        None,
-        0,
-        None,
-        None,
-        true,
-        true,
+        "windows", "x86_64", &storage, None, 0, None, None, true, true,
     );
     let wv = missing_checks.iter().find(|c| c.id == "webview2").unwrap();
     assert_eq!(wv.status, CheckStatus::Missing);

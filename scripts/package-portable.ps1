@@ -91,7 +91,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
     $entries = $archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }
-    Write-Host "Contenido de $zipPath:"
+    Write-Host "Contenido de ${zipPath}:"
     $entries | ForEach-Object { Write-Host "  $_" }
 
     $required = @(
