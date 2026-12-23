@@ -304,7 +304,12 @@ impl PlaybackRenderer {
         let step = f64::from(buf.sample_rate) / f64::from(out_sample_rate);
         let max_frame = buf.frames.saturating_sub(1);
 
+        let mut ended = false;
         for out_frame in out.chunks_exact_mut(out_channels) {
+            if ended {
+                out_frame.fill(0.0);
+                continue;
+            }
             if self.read_cursor >= (buf.frames as f64) {
                 out_frame.fill(0.0);
                 self.read_cursor = 0.0;
@@ -313,6 +318,7 @@ impl PlaybackRenderer {
                     .state
                     .store(PlaybackState::Stopped as u8, Ordering::Release);
                 self.shared.end_reached.store(true, Ordering::Release);
+                ended = true;
                 continue;
             }
 
@@ -363,8 +369,10 @@ impl PlaybackRenderer {
             }
         }
 
-        let pos = (self.read_cursor.floor() as usize).min(buf.frames);
-        self.shared.position_frames.store(pos, Ordering::Release);
+        if !ended {
+            let pos = (self.read_cursor.floor() as usize).min(buf.frames);
+            self.shared.position_frames.store(pos, Ordering::Release);
+        }
     }
 }
 
