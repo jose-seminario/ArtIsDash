@@ -1,9 +1,19 @@
+pub mod asrc;
 pub mod backend;
+pub mod buffer;
+pub mod drift;
 pub mod routing;
+pub mod simulation;
+pub mod telemetry;
 pub mod types;
 
+pub use asrc::{AdaptiveResampler, AsrcConfig, AsrcError, MAX_ASRC_CHANNELS};
 pub use backend::AudioBackend;
+pub use buffer::{audio_ring_buffer, AudioRingConsumer, AudioRingProducer, BufferMetrics};
+pub use drift::{corrected_ratio_from, ClockDriftController, DriftControllerConfig, DriftStep};
 pub use routing::RoutingGuard;
+pub use simulation::{run_drift_simulation, DriftSimulationConfig, DriftSimulationResult};
+pub use telemetry::{AtomicSyncTelemetry, SyncTelemetrySnapshot};
 pub use types::{
     AudioSampleFormat, CaptureSourceKind, EndpointDirection, EndpointInfo, RealtimeEngineState,
     RealtimeError, RealtimeTelemetry, RoutingConfig, RoutingWarning, ValidatedRouting,
