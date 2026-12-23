@@ -120,10 +120,16 @@ pub fn run_drift_simulation(
             }
         }
 
-        // 2. Actualizar controlador PI con la ocupacion actual del ring buffer.
-        let occ_frames = consumer.available_frames();
+        // 2. Ejecutar remuestreo ASRC consumiendo del buffer SPSC lock-free y medir
+        // la ocupacion media real del bloque (punto medio entre pico y valle del diente de sierra).
+        let occ_before_frames = consumer.available_frames();
+        let (_, written) = asrc.process_from_ring(&mut consumer, &mut out_buf)?;
+        let occ_after_frames = consumer.available_frames();
+        total_output_frames += written as u64;
+
+        let occ_mean_frames = (occ_before_frames + occ_after_frames) / 2;
         let step = pi.update(
-            occ_frames,
+            occ_mean_frames,
             consumer.capacity_frames(),
             f64::from(cfg.input_sample_rate),
             asrc.nominal_ratio(),
@@ -138,10 +144,6 @@ pub fn run_drift_simulation(
         }
 
         let corrected_ratio = asrc.set_drift_correction(step.correction_rel)?;
-
-        // 3. Ejecutar remuestreo ASRC consumiendo del buffer SPSC lock-free.
-        let (_, written) = asrc.process_from_ring(&mut consumer, &mut out_buf)?;
-        total_output_frames += written as u64;
 
         for f in 0..written {
             for ch in 0..cfg.channels {
@@ -162,7 +164,7 @@ pub fn run_drift_simulation(
             prev_ch0 = Some(s0);
         }
 
-        let occ_ratio = consumer.occupancy_ratio();
+        let occ_ratio = (occ_mean_frames as f64) / (consumer.capacity_frames() as f64);
         telemetry.record_block(
             occ_ratio,
             metrics.underruns(),
