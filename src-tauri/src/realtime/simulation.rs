@@ -37,6 +37,8 @@ pub struct DriftSimulationResult {
     pub steady_max_abs_error_ratio: f64,
     pub max_abs_correction_ppm: f64,
     pub saturated_blocks: u64,
+    /// Bloques saturados en el ultimo 25 % (debe ser 0: sin saturacion permanente).
+    pub steady_saturated_blocks: u64,
     pub non_finite_output_samples: u64,
     pub max_sample_delta: f32,
     pub total_output_frames: u64,
@@ -91,6 +93,7 @@ pub fn run_drift_simulation(
     let mut steady_max_abs_err = 0.0_f64;
     let mut max_abs_corr_ppm = 0.0_f64;
     let mut saturated_blocks = 0_u64;
+    let mut steady_saturated_blocks = 0_u64;
     let mut non_finite_output_samples = 0_u64;
     let mut max_sample_delta = 0.0_f32;
     let mut prev_ch0: Option<f32> = None;
@@ -137,6 +140,9 @@ pub fn run_drift_simulation(
         );
         if step.saturated {
             saturated_blocks += 1;
+            if block >= steady_start {
+                steady_saturated_blocks += 1;
+            }
         }
         let abs_ppm = step.correction_ppm.abs();
         if abs_ppm > max_abs_corr_ppm {
@@ -198,6 +204,7 @@ pub fn run_drift_simulation(
         steady_max_abs_error_ratio: steady_max_abs_err,
         max_abs_correction_ppm: max_abs_corr_ppm,
         saturated_blocks,
+        steady_saturated_blocks,
         non_finite_output_samples,
         max_sample_delta,
         total_output_frames,

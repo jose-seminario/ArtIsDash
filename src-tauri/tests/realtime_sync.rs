@@ -221,10 +221,18 @@ fn drift_simulation_converges_for_plus_minus_150_and_50_ppm_and_44k_to_48k() {
             "caso {in_sr}->{out_sr} {drift_ppm} ppm: delta={}",
             res.max_sample_delta
         );
+        // Permitir saturacion transitoria breve en arranque por el escalon de medio bloque,
+        // pero exigir cero saturacion permanente en estado estacionario (ultimo 25 %).
+        assert_eq!(
+            res.steady_saturated_blocks, 0,
+            "saturacion permanente en caso {in_sr}->{out_sr} {drift_ppm} ppm: {}",
+            res.steady_saturated_blocks
+        );
         assert!(
-            res.saturated_blocks < 25,
-            "saturacion excesiva en caso {in_sr}->{out_sr} {drift_ppm} ppm: {}",
-            res.saturated_blocks
+            res.saturated_blocks < res.telemetry.blocks_processed / 5,
+            "saturacion excesiva en caso {in_sr}->{out_sr} {drift_ppm} ppm: {}/{}",
+            res.saturated_blocks,
+            res.telemetry.blocks_processed
         );
         assert!(res.telemetry.pi_correction_ppm.abs() < base_pi.max_correction_ppm);
     }
