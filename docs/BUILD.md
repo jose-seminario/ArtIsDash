@@ -1,28 +1,29 @@
 # Compilación Remota con GitHub Actions
 
-ArtIsDash está configurado para compilarse y probarse **exclusivamente en runners Windows de GitHub Actions** (`windows-2022`), sin instalar Rust, Visual Studio Build Tools, Windows SDK ni Node.js en la computadora local.
+ArtIsDash se compila y prueba **exclusivamente en runners `windows-2022` de GitHub Actions**, sin instalar Rust, Visual Studio Build Tools, Windows SDK ni Node.js en la PC local.
 
 ## Workflows disponibles
 
-| Archivo | Disparador | Función |
+| Archivo | Disparador | Qué ejecuta |
 | :--- | :--- | :--- |
-| `.github/workflows/ci.yml` | `push` / `pull_request` a `main`, o ejecución manual | Ejecuta `rustfmt --check`, `clippy -D warnings`, `cargo test` y build release de `artisdash-dsp`. Cuando exista `package.json`, también valida TypeScript y build del frontend. |
-| `.github/workflows/build-windows.yml` | Manual (`workflow_dispatch`) o cambios en `src/`, `src-tauri/`, `crates/` | Compila la app de escritorio Tauri 2 para `x86_64-pc-windows-msvc` y sube el artefacto `ArtIsDash-windows-x64` (retención: 14 días). |
-| `.github/workflows/release.yml` | Push de un tag `v*.*.*` | Genera instaladores Windows (NSIS/MSI) y crea un **borrador de Release** en GitHub sin certificados privados. |
+| `.github/workflows/ci.yml` | `push` / `pull_request` a `main`, o manual | 1) Instala dependencias npm (`npm ci` si existe `package-lock.json`, si no `npm install`), ejecuta `tsc --noEmit` y `vite build`. 2) Genera iconos minimalistas si faltan (`scripts/ensure-icons.ps1`). 3) Ejecuta `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (DSP + backend Tauri) y `cargo build -p artisdash-dsp --release`. |
+| `.github/workflows/build-windows.yml` | Manual o cambios en `src/`, `src-tauri/`, `crates/`, `scripts/`, manifiestos | Compila la app **Tauri 2 Windows x64** (`npx tauri build --target x86_64-pc-windows-msvc`) y sube el artefacto `ArtIsDash-windows-x64` (`.exe`, NSIS, MSI; retención 14 días). |
+| `.github/workflows/release.yml` | Push de tag `v*.*.*` | Genera instaladores Windows y crea un **borrador de Release** en GitHub sin certificados privados. |
 
-## Cómo ejecutar y descargar artefactos
+## Pruebas que ejecuta CI vs. pruebas que requieren hardware real
 
-1. Sube los cambios a la rama `main` del repositorio `https://github.com/jose-seminario/ArtIsDash`.
-2. Abre la pestaña **Actions** en GitHub.
-3. Selecciona el workflow **CI** o **Build Windows (Tauri 2)** y entra en la ejecución más reciente.
-4. En **CI**, revisa los logs de `Rust DSP (Windows MSVC)` (formato, lint, tests y compilación).
-5. Cuando esté activa la compilación de escritorio (**Etapa 6+**), descarga el paquete `ArtIsDash-windows-x64` desde la sección **Artifacts** al final de la ejecución.
+* **Verificables en GitHub Actions (`windows-2022`):**
+  * Tipado TypeScript y build Vite del frontend.
+  * Formato (`rustfmt`), lint (`clippy -D warnings`) y compilación Tauri 2 x64.
+  * Todos los tests de `artisdash-dsp` (EQ, limitador, true peak, clipping, estabilidad, suavizado, bypass bit-exact, WAV PCM16/24/Float32).
+  * Tests de integración de `src-tauri` (`PlaybackRenderer`, crossfade A/B, resampling lineal, mapeo multicanal, flujo WAV, sanitización y curva EQ).
+* **Requieren hardware de audio real (tu Windows 11):**
+  * Enumeración real de auriculares/DACs por CPAL.
+  * Reproducción audible de Original vs. Processed y cambio A/B.
+  * Comprobación subjetiva de ausencia de clics/dropouts en hardware físico.
+  * Diálogos nativos de abrir/guardar y renderizado en WebView2.
 
-## Nota sobre firmas y seguridad
+## Nota sobre iconos y firmas
 
-* No se almacenan certificados `.p12`/`.pfx`, contraseñas ni claves privadas en el repositorio.
-* Los ejecutables e instaladores generados por `build-windows.yml` y `release.yml` inicialmente **no tienen firma digital comercial** (Windows SmartScreen puede mostrar advertencia hasta que exista firma oficial).
-
-## Nota sobre pruebas de audio
-
-GitHub Actions **no prueba hardware de audio real**. La verificación de dispositivos WASAPI, latencia real, estabilidad ante desconexión y comparación auditiva A/B debe realizarse manualmente ejecutando el artefacto descargado en Windows 11.
+* Si `src-tauri/icons/icon.ico` no existe en el repositorio, `scripts/ensure-icons.ps1` genera iconos minimalistas negro/grafito/rojo **dentro del runner efímero** usando `System.Drawing` (sin herramientas externas).
+* Los artefactos iniciales **no están firmados comercialmente** (Windows SmartScreen puede mostrar advertencia).

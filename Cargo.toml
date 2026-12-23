@@ -2,7 +2,7 @@
 resolver = "2"
 members = [
     "crates/artisdash-dsp",
-    # "src-tauri" se añadirá en Etapa 5/6 cuando se integren WASAPI y Tauri 2.
+    "src-tauri",
 ]
 
 [workspace.package]

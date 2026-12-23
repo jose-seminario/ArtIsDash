@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    background-color: #090a0d;
+    color: #eceef2;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    user-select: none;
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 4px;
+    border-radius: 9999px;
+    background: #262a34;
+    outline: none;
+    cursor: pointer;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background: #e11d2e;
+    border: 2px solid #090a0d;
+    box-shadow: 0 0 0 1px rgba(225, 29, 46, 0.45);
+    transition: transform 0.12s ease, background-color 0.12s ease;
+  }
+
+  input[type="range"]::-webkit-slider-thumb:hover {
+    background: #f42a3b;
+    transform: scale(1.12);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

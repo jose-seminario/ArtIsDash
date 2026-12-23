@@ -16,18 +16,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Tauri 2 app files exist
-        shell: pwsh
-        run: |
-          if (-not ((Test-Path "package.json") -and (Test-Path "src-tauri/Cargo.toml") -and (Test-Path "src-tauri/tauri.conf.json"))) {
-            throw "Falta la aplicacion Tauri 2 (src-tauri/ o package.json). No se puede empaquetar un release todavia."
-          }
-
-      - name: Setup Node.js LTS
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "npm"
 
       - name: Install Rust toolchain (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@v1
@@ -39,7 +31,17 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install frontend dependencies
-        run: npm ci
+        shell: pwsh
+        run: |
+          if (Test-Path "package-lock.json") {
+            npm ci
+          } else {
+            npm install
+          }
+
+      - name: Ensure Windows icons exist in runner
+        shell: pwsh
+        run: ./scripts/ensure-icons.ps1
 
       # No se incluyen certificados privados ni claves en el repositorio.
       # El release se crea como borrador para revision manual antes de publicar.
