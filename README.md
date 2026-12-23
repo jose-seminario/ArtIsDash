@@ -5,6 +5,10 @@
 ArtIsDash es un proyecto gratuito, independiente y de código abierto (`MIT`) enfocado en procesamiento de audio competitivo real, construido con **Rust + Tauri 2 + React + TypeScript**.
 
 > **Alcance actual (Etapa 5 — Offline WAV MVP):** ArtIsDash actualmente permite cargar archivos WAV (`PCM16`, `PCM24`, `Float32`) o generar señales deterministas, procesarlos con nuestro motor DSP propio (`artisdash-dsp`), inspeccionar métricas reales, escuchar Original vs. Procesado mediante **CPAL** con cambio A/B y exportar el resultado. **Todavía NO realiza captura WASAPI en vivo ni procesa audio de videojuegos** (previsto para la Etapa 6).
+>
+> **Modalidades de distribución Windows x64:**
+> * **`ArtIsDash-Setup-windows-x64`** — instaladores NSIS/MSI (`%LOCALAPPDATA%\ArtIsDash\`).
+> * **`ArtIsDash-Portable-windows-x64`** — `ArtIsDash-Portable-windows-x64.zip` ejecutable directamente sin instalador (`Data/`, `Profiles/`, `Data/EBWebView/` junto al `.exe`).
 
 ## Principios
 

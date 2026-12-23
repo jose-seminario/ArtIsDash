@@ -9,6 +9,7 @@ import type {
   PlaybackAction,
   PlaybackSource,
   PlaybackStatus,
+  SystemDiagnosticsReport,
   WavComparisonReport,
   WavInfo,
   WavOutputFormat,
@@ -16,6 +17,9 @@ import type {
 
 export const audioApi = {
   getEngineStatus: () => invoke<EngineStatus>("get_engine_status"),
+
+  getSystemDiagnostics: () =>
+    invoke<SystemDiagnosticsReport>("get_system_diagnostics"),
 
   listOutputDevices: () => invoke<OutputDeviceInfo[]>("list_output_devices"),
 

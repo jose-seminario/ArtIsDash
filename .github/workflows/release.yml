@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release-windows:
-    name: Package Windows Release (Unsigned)
+    name: Package Windows Release (Setup + Portable, Unsigned)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -45,14 +45,26 @@ jobs:
 
       # No se incluyen certificados privados ni claves en el repositorio.
       # El release se crea como borrador para revision manual antes de publicar.
-      - name: Build and draft GitHub Release
+      - name: Build and draft GitHub Release (Setup installers)
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "ArtIsDash ${{ github.ref_name }}"
-          releaseBody: "Artefactos Windows 11 x64 compilados remotamente en GitHub Actions (sin firma digital comercial)."
+          releaseBody: "Artefactos Windows 11 x64 (Setup y Portable) compilados remotamente en GitHub Actions (sin firma digital comercial)."
           releaseDraft: true
           prerelease: false
           args: --target x86_64-pc-windows-msvc
+
+      - name: Package and verify Portable ZIP
+        shell: pwsh
+        run: ./scripts/package-portable.ps1
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArtIsDash-Portable-windows-x64
+          path: dist-portable/ArtIsDash-Portable-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30

@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build ArtIsDash Windows x64
+    name: Build ArtIsDash Windows x64 (Setup + Portable)
     runs-on: windows-2022
     steps:
       - name: Checkout repository
@@ -53,19 +53,29 @@ jobs:
         shell: pwsh
         run: ./scripts/ensure-icons.ps1
 
-      - name: Build Tauri 2 Windows bundle
+      - name: Build Tauri 2 Windows bundle (exe + NSIS + MSI)
         run: npx tauri build --target x86_64-pc-windows-msvc
 
-      - name: Upload Windows executable & installers
+      - name: Verify and upload Setup installers artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ArtIsDash-windows-x64
+          name: ArtIsDash-Setup-windows-x64
           path: |
-            target/x86_64-pc-windows-msvc/release/*.exe
             target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-            src-tauri/target/x86_64-pc-windows-msvc/release/*.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
             src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Package and verify Portable ZIP
+        shell: pwsh
+        run: ./scripts/package-portable.ps1
+
+      - name: Upload Portable ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArtIsDash-Portable-windows-x64
+          path: dist-portable/ArtIsDash-Portable-windows-x64.zip
+          if-no-files-found: error
           retention-days: 14

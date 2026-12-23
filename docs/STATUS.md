@@ -5,20 +5,17 @@
 Este documento distingue con rigor qué está verificado en CI, qué solo está escrito, qué no ha sido probado en hardware y qué sigue pendiente.
 
 ## 1. Implementado y probado en GitHub Actions (CI en verde)
-* **`crates/artisdash-dsp`** (commit `309cfcf`, [CI Run #3](https://github.com/jose-seminario/ArtIsDash/actions/runs/51448073011)):
-  * `cargo fmt --all -- --check` — **Passed**
-  * `cargo clippy --workspace --all-targets -- -D warnings` — **Passed**
-  * `cargo test --workspace` — **Passed**
-  * `cargo build -p artisdash-dsp --release --target x86_64-pc-windows-msvc` — **Passed**
+* **`crates/artisdash-dsp`** (commit `309cfcf`, [CI Run #3](https://github.com/jose-seminario/ArtIsDash/actions/runs/51448073011)) y **Etapa 5 Tauri 2 + CPAL + UI MVP** (commit `5c33b06`, [CI Run #8](https://github.com/jose-seminario/ArtIsDash/actions/runs/51454675838), [Build Windows #8](https://github.com/jose-seminario/ArtIsDash/actions/runs/51454675800)):
+  * `TypeScript typecheck`, `vite build`, `rustfmt`, `clippy -D warnings`, `cargo test --workspace`, build release DSP y bundle Windows x64 (`ArtIsDash-windows-x64`, `7.72 MB`).
   * *(Nota: sin iniciar sesión en GitHub solo es visible el estado Passed de cada paso; el desglose stdout individual requiere login).*
 
-## 2. Implementado en código en Etapa 5 (pendiente de compilación y pruebas en GitHub Actions)
-* **Backend Tauri 2 (`src-tauri/`):**
-  * `Cargo.toml`, `build.rs`, `tauri.conf.json`, `capabilities/default.json`, `src/main.rs`, `src/lib.rs`, `src/error.rs`, `src/state.rs`, `src/commands/mod.rs`.
-  * **Salida de audio CPAL `0.15.3` (`src-tauri/src/playback/`):** `engine.rs` (`PlaybackShared` + `PlaybackRenderer` con crossfade A/B de 5 ms, resampling lineal explícito y mapeo multicanal explícito) y `cpal_output.rs` (hilo dedicado, negociación de formato y soporte `F32`/`I16`/`U16`).
-  * **Pruebas de integración backend (`src-tauri/tests/app_integration.rs`):** passthrough exacto, crossfade A/B, estados Play/Pause/Stop/Seek/fin de archivo, resampling y mapeo multicanal, flujo WAV completo (`load -> bypass bit-exact -> process -> export`), manejo de errores/corrupción, sanitización de parámetros y curva EQ exacta.
-* **Interfaz MVP única (`src/`):** `App.tsx`, `components/EqCurve.tsx`, `services/api.ts`, `types/audio.ts`, estilos Tailwind en negro/grafito/rojo.
-* **Workflows y utilidades:** `scripts/ensure-icons.ps1` (iconos minimalistas generados solo en el runner CI cuando no existen), actualización de `ci.yml`, `build-windows.yml` y `release.yml`.
+## 2. Implementado en código — Modalidad Portable + Diagnóstico (pendiente de push y CI remoto)
+* **Modo Portable + Instalado desde el mismo binario:**
+  * `src-tauri/src/portable.rs` — detección automática por `portable.flag` o carpeta `Data/` junto al `.exe` (`Portable` → `<exe>/Data`, `<exe>/Profiles`, `<exe>/Data/EBWebView`; `Installed` → `%LOCALAPPDATA%\ArtIsDash\{Data,Profiles,Data\EBWebView}`).
+  * `src-tauri/src/lib.rs` + `tauri.conf.json` (`"create": false`) — ventana principal creada con `WebviewWindowBuilder::data_directory(...)` para confinar la caché de WebView2 dentro de `Data/EBWebView`.
+  * `src-tauri/src/diagnostics.rs` + comando `get_system_diagnostics` + panel desplegable en `src/App.tsx` — verifica plataforma Windows x64, versión de WebView2, dispositivos de salida CPAL y escritura en `Data/`/`Profiles/`, con botón **Volver a comprobar** y enlaces oficiales de Microsoft (sin descargas automáticas).
+  * `scripts/package-portable.ps1` + workflows `build-windows.yml` y `release.yml` — generan **dos artefactos separados**: `ArtIsDash-Setup-windows-x64` (NSIS/MSI intactos) y `ArtIsDash-Portable-windows-x64` (`ArtIsDash-Portable-windows-x64.zip`).
+  * Nuevos tests en `src-tauri/tests/app_integration.rs` (`portable_and_installed_storage_paths_resolve_correctly`, `diagnostics_report_marks_missing_components_with_official_urls`).
 
 ## 3. Implementado pero NO verificado en hardware real
 * **Reproducción física con CPAL en Windows 11:** GitHub Actions (`windows-2022`) puede compilar Tauri 2 y probar `PlaybackRenderer` y `AppState`, pero **no dispone de altavoces/auriculares reales**. La calidad auditiva, la latencia percibida, el comportamiento con distintos dispositivos USB/Bluetooth y la ausencia de clics en hardware deben probarse manualmente descargando el ejecutable en Windows 11.

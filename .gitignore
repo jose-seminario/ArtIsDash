@@ -1,6 +1,7 @@
 # Build outputs
 target/
 dist/
+dist-portable/
 out/
 src-tauri/target/
 

@@ -11,6 +11,8 @@ import type {
   FilterKind,
   OutputDeviceInfo,
   PlaybackStatus,
+  StoragePaths,
+  SystemDiagnosticsReport,
   WavComparisonReport,
   WavInfo,
   WavOutputFormat,
@@ -70,6 +72,10 @@ function fmtSecs(frames: number, sr: number): string {
 
 export default function App() {
   const [dspVersion, setDspVersion] = useState<string>("—");
+  const [storage, setStorage] = useState<StoragePaths | null>(null);
+  const [diagnostics, setDiagnostics] =
+    useState<SystemDiagnosticsReport | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [params, setParams] = useState<DspParams>(INITIAL_PARAMS);
   const [eqCurve, setEqCurve] = useState<EqCurveResponse | null>(null);
   const [wav, setWav] = useState<WavInfo | null>(null);
@@ -96,13 +102,25 @@ export default function App() {
     }
   }, []);
 
+  const refreshDiagnostics = useCallback(async () => {
+    try {
+      const diag = await audioApi.getSystemDiagnostics();
+      setDiagnostics(diag);
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
   const syncInitial = useCallback(async () => {
     try {
-      const [status, devList] = await Promise.all([
+      const [status, devList, diag] = await Promise.all([
         audioApi.getEngineStatus(),
         audioApi.listOutputDevices(),
+        audioApi.getSystemDiagnostics(),
       ]);
       setDspVersion(status.dsp_version);
+      setStorage(status.storage);
+      setDiagnostics(diag);
       setParams(status.params);
       setWav(status.wav);
       setComparison(status.last_comparison);
@@ -338,6 +356,21 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+            {storage ? (
+              <span className="rounded border border-edge bg-panel px-2.5 py-1 text-[#CBD2DF]">
+                {storage.mode.toUpperCase()}
+              </span>
+            ) : null}
+            <button
+              onClick={() => setShowDiagnostics((v) => !v)}
+              className="rounded border border-edge bg-panel px-2.5 py-1 text-muted hover:text-[#ECEEF2]"
+            >
+              Diagnostico
+              {diagnostics &&
+              diagnostics.checks.some((c) => c.status !== "Ok")
+                ? " (!)"
+                : ""}
+            </button>
             <span className="rounded border border-edge bg-panel px-2.5 py-1 text-muted">
               SIN CAPTURA WASAPI EN VIVO (ETAPA 6)
             </span>
@@ -367,6 +400,64 @@ export default function App() {
           <div className="rounded-lg border border-edge bg-panel px-4 py-2 text-xs text-[#CBD2DF]">
             {notice}
           </div>
+        ) : null}
+
+        {showDiagnostics && diagnostics ? (
+          <section className="rounded-xl border border-edge bg-graphite p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-xs font-semibold uppercase tracking-widest text-muted">
+                  Diagnostico del Sistema (solo lectura)
+                </h2>
+                <p className="font-mono text-[11px] text-muted">
+                  Modo: {diagnostics.storage_mode} · {diagnostics.os} (
+                  {diagnostics.arch})
+                </p>
+              </div>
+              <button
+                onClick={() => void refreshDiagnostics()}
+                className="rounded border border-edge bg-panel px-3 py-1.5 text-xs hover:border-accent"
+              >
+                Volver a comprobar
+              </button>
+            </div>
+            <div className="grid gap-2 md:grid-cols-2">
+              {diagnostics.checks.map((chk) => (
+                <div
+                  key={chk.id}
+                  className="rounded-lg border border-edge bg-obsidian/70 p-3 text-xs"
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="font-medium text-[#ECEEF2]">
+                      {chk.label}
+                    </span>
+                    <span
+                      className={`font-mono text-[10px] uppercase ${
+                        chk.status === "Ok"
+                          ? "text-emerald-400"
+                          : chk.status === "Warning"
+                            ? "text-amber-300"
+                            : "text-[#FF8A94]"
+                      }`}
+                    >
+                      {chk.status}
+                    </span>
+                  </div>
+                  <p className="text-[#9BA3B4]">{chk.detail}</p>
+                  {chk.official_url ? (
+                    <a
+                      href={chk.official_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mt-1 inline-block font-mono text-[11px] text-[#FF8A94] underline hover:text-accent-hover"
+                    >
+                      Enlace oficial
+                    </a>
+                  ) : null}
+                </div>
+              ))}
+            </div>
+          </section>
         ) : null}
 
         {/* A. Panel de procesamiento y reproduccion */}

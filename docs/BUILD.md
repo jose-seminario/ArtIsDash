@@ -23,6 +23,17 @@ ArtIsDash se compila y prueba **exclusivamente en runners `windows-2022` de GitH
   * Comprobación subjetiva de ausencia de clics/dropouts en hardware físico.
   * Diálogos nativos de abrir/guardar y renderizado en WebView2.
 
+## Artefactos Windows generados (dos modalidades independientes)
+
+`build-windows.yml` y `release.yml` compilan **una sola vez** el mismo código fuente (`artisdash-dsp` + Tauri 2 + CPAL + UI) y publican **dos artefactos separados** (el instalador no se reemplaza ni elimina):
+
+| Artefacto | Contenido | Uso |
+| :--- | :--- | :--- |
+| **`ArtIsDash-Setup-windows-x64`** | Instaladores NSIS (`*.exe`) y MSI (`*.msi`) | Instalación estándar en Windows 10/11 x64 (`%LOCALAPPDATA%\ArtIsDash\Data` y `Profiles`). |
+| **`ArtIsDash-Portable-windows-x64`** | `ArtIsDash-Portable-windows-x64.zip` (`ArtIsDash-Portable/{ArtIsDash.exe, portable.flag, Data/, Profiles/, README-PORTABLE.txt}`) | Extracción y ejecución directa de `ArtIsDash.exe` sin instalador ni registro (`Data/`, `Profiles/` y `Data/EBWebView/` junto al ejecutable). |
+
+> **Nota sobre WebView2 en modo portable:** Si un equipo Windows 10 carece completamente de Microsoft Edge WebView2 Runtime, la ventana de Tauri no puede abrirse para mostrar el panel de diagnóstico interno. Por eso `README-PORTABLE.txt` incluye el enlace oficial de Microsoft (`https://developer.microsoft.com/en-us/microsoft-edge/webview2/`). ArtIsDash nunca descarga ni ejecuta instaladores silenciosamente.
+
 ## Nota sobre iconos y firmas
 
 * Si `src-tauri/icons/icon.ico` no existe en el repositorio, `scripts/ensure-icons.ps1` genera iconos minimalistas negro/grafito/rojo **dentro del runner efímero** usando `System.Drawing` (sin herramientas externas).

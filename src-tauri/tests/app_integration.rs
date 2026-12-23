@@ -1,9 +1,11 @@
+use artisdash_app_lib::diagnostics::{build_checks, CheckStatus, OFFICIAL_WEBVIEW2_URL};
 use artisdash_app_lib::error::AppError;
 use artisdash_app_lib::playback::engine::{
     ConversionInfo, PlaybackBuffers, PlaybackRenderer, PlaybackShared, PlaybackSource,
     PlaybackState,
 };
 use artisdash_app_lib::playback::PlaybackAction;
+use artisdash_app_lib::portable::{StorageMode, StoragePaths, PORTABLE_MARKER_FILE};
 use artisdash_app_lib::state::{AppState, DemoSignalKind};
 use artisdash_dsp::{
     generate_signal, read_wav_file, write_wav_file, BiquadCoeffs, DspParams, EqBandParams,
@@ -343,4 +345,81 @@ fn eq_curve_matches_dsp_biquad_coeffs_and_demo_signal_works() {
     assert!(state
         .load_demo_signal(DemoSignalKind::Sine1k, 48_000, 0, 1.0)
         .is_err());
+}
+
+#[test]
+fn portable_and_installed_storage_paths_resolve_correctly() {
+    let root = temp_dir("storage_modes");
+    let local_app_data = root.join("LocalAppData");
+
+    // 1. Sin marcador ni carpeta Data -> modo Installed en LOCALAPPDATA/ArtIsDash.
+    let installed_exe_dir = root.join("ProgramFilesApp");
+    std::fs::create_dir_all(&installed_exe_dir).unwrap();
+    let installed = StoragePaths::resolve_from(&installed_exe_dir, Some(&local_app_data));
+    assert_eq!(installed.mode, StorageMode::Installed);
+    assert_eq!(installed.data_dir, local_app_data.join("ArtIsDash").join("Data"));
+    assert_eq!(installed.profiles_dir, local_app_data.join("ArtIsDash").join("Profiles"));
+    assert_eq!(installed.webview_data_dir, installed.data_dir.join("EBWebView"));
+
+    // 2. Con archivo marcador `portable.flag` -> modo Portable junto al exe.
+    let portable_flag_dir = root.join("PortableFlag");
+    std::fs::create_dir_all(&portable_flag_dir).unwrap();
+    std::fs::write(portable_flag_dir.join(PORTABLE_MARKER_FILE), b"portable").unwrap();
+    let portable_a = StoragePaths::resolve_from(&portable_flag_dir, Some(&local_app_data));
+    assert_eq!(portable_a.mode, StorageMode::Portable);
+    assert_eq!(portable_a.data_dir, portable_flag_dir.join("Data"));
+    assert_eq!(portable_a.profiles_dir, portable_flag_dir.join("Profiles"));
+    assert_eq!(portable_a.webview_data_dir, portable_flag_dir.join("Data").join("EBWebView"));
+    portable_a.ensure_directories().unwrap();
+    assert!(StoragePaths::is_dir_writable(&portable_a.data_dir));
+    assert!(StoragePaths::is_dir_writable(&portable_a.profiles_dir));
+
+    // 3. Con carpeta `Data/` existente -> modo Portable junto al exe.
+    let portable_dir = root.join("PortableDataDir");
+    std::fs::create_dir_all(portable_dir.join("Data")).unwrap();
+    let portable_b = StoragePaths::resolve_from(&portable_dir, Some(&local_app_data));
+    assert_eq!(portable_b.mode, StorageMode::Portable);
+    assert_eq!(portable_b.data_dir, portable_dir.join("Data"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn diagnostics_report_marks_missing_components_with_official_urls() {
+    let root = temp_dir("diagnostics");
+    let storage = StoragePaths::resolve_from(&root, Some(&root.join("LocalAppData")));
+
+    let missing_checks = build_checks(
+        "windows",
+        "x86_64",
+        &storage,
+        None,
+        0,
+        None,
+        None,
+        true,
+        true,
+    );
+    let wv = missing_checks.iter().find(|c| c.id == "webview2").unwrap();
+    assert_eq!(wv.status, CheckStatus::Missing);
+    assert_eq!(wv.official_url.as_deref(), Some(OFFICIAL_WEBVIEW2_URL));
+
+    let audio = missing_checks.iter().find(|c| c.id == "audio").unwrap();
+    assert_eq!(audio.status, CheckStatus::Missing);
+    assert!(audio.official_url.is_some());
+
+    let ok_checks = build_checks(
+        "windows",
+        "x86_64",
+        &storage,
+        Some("130.0.0.0"),
+        2,
+        Some("Speakers"),
+        None,
+        true,
+        true,
+    );
+    assert!(ok_checks.iter().all(|c| c.status == CheckStatus::Ok));
+
+    let _ = std::fs::remove_dir_all(&root);
 }

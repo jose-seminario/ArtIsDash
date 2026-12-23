@@ -116,9 +116,44 @@ export interface PlaybackStatus {
   end_reached: boolean;
 }
 
+export type StorageMode = "Portable" | "Installed";
+
+export interface StoragePaths {
+  mode: StorageMode;
+  base_dir: string;
+  data_dir: string;
+  profiles_dir: string;
+  webview_data_dir: string;
+  exe_dir: string;
+}
+
+export type CheckStatus = "Ok" | "Warning" | "Missing";
+
+export interface DiagnosticCheck {
+  id: string;
+  label: string;
+  status: CheckStatus;
+  detail: string;
+  official_url: string | null;
+}
+
+export interface SystemDiagnosticsReport {
+  os: string;
+  arch: string;
+  storage_mode: StorageMode;
+  data_dir: string;
+  profiles_dir: string;
+  webview_data_dir: string;
+  webview2_version: string | null;
+  audio_output_count: number;
+  default_audio_output: string | null;
+  checks: DiagnosticCheck[];
+}
+
 export interface EngineStatus {
   dsp_version: string;
   processing_busy: boolean;
+  storage: StoragePaths;
   wav: WavInfo | null;
   params: DspParams;
   last_comparison: WavComparisonReport | null;

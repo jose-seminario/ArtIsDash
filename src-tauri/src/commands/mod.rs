@@ -1,3 +1,4 @@
+use crate::diagnostics::SystemDiagnosticsReport;
 use crate::error::AppError;
 use crate::playback::cpal_output::OutputDeviceInfo;
 use crate::playback::engine::PlaybackSource;
@@ -13,6 +14,11 @@ use tauri::State;
 #[tauri::command]
 pub fn get_engine_status(state: State<'_, Arc<AppState>>) -> EngineStatus {
     state.status()
+}
+
+#[tauri::command]
+pub fn get_system_diagnostics(state: State<'_, Arc<AppState>>) -> SystemDiagnosticsReport {
+    state.diagnostics()
 }
 
 #[tauri::command]

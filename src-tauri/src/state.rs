@@ -1,5 +1,7 @@
+use crate::diagnostics::{collect_diagnostics, SystemDiagnosticsReport};
 use crate::error::AppError;
 use crate::playback::{PlaybackController, PlaybackStatus};
+use crate::portable::StoragePaths;
 use artisdash_dsp::{
     generate_signal, measure_interleaved, process_wav_buffer, read_wav_file, write_wav_file,
     AtomicDspParams, AudioMetrics, BiquadCoeffs, DspParams, TestSignal, WavBuffer,
@@ -45,6 +47,7 @@ pub struct ExportResult {
 pub struct EngineStatus {
     pub dsp_version: String,
     pub processing_busy: bool,
+    pub storage: StoragePaths,
     pub wav: Option<WavInfo>,
     pub params: DspParams,
     pub last_comparison: Option<WavComparisonReport>,
@@ -62,6 +65,7 @@ pub enum DemoSignalKind {
 
 /// Estado compartido del backend Tauri.
 pub struct AppState {
+    pub storage: StoragePaths,
     pub params: AtomicDspParams,
     pub processing_busy: AtomicBool,
     pub loaded: RwLock<Option<(WavInfo, WavBuffer)>>,
@@ -71,13 +75,22 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
+        Self::new_with_storage(StoragePaths::resolve_current())
+    }
+
+    pub fn new_with_storage(storage: StoragePaths) -> Self {
         Self {
+            storage,
             params: AtomicDspParams::new(DspParams::default()),
             processing_busy: AtomicBool::new(false),
             loaded: RwLock::new(None),
             processed: RwLock::new(None),
             playback: PlaybackController::new(),
         }
+    }
+
+    pub fn diagnostics(&self) -> SystemDiagnosticsReport {
+        collect_diagnostics(&self.storage)
     }
 
     pub fn status(&self) -> EngineStatus {
@@ -94,6 +107,7 @@ impl AppState {
         EngineStatus {
             dsp_version: env!("CARGO_PKG_VERSION").to_string(),
             processing_busy: self.processing_busy.load(Ordering::Acquire),
+            storage: self.storage.clone(),
             wav,
             params: self.params.load(),
             last_comparison,
