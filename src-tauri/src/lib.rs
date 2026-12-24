@@ -55,6 +55,10 @@ pub fn run() {
             commands::set_playback_source,
             commands::playback_control,
             commands::get_playback_status,
+            commands::wasapi_list_endpoints,
+            commands::wasapi_get_default_endpoint,
+            commands::wasapi_get_endpoint_capabilities,
+            commands::wasapi_device_service_status,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar la aplicacion Tauri 2 de ArtIsDash");

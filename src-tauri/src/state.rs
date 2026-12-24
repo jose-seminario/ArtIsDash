@@ -2,6 +2,7 @@ use crate::diagnostics::{collect_diagnostics, SystemDiagnosticsReport};
 use crate::error::AppError;
 use crate::playback::{PlaybackController, PlaybackStatus};
 use crate::portable::StoragePaths;
+use crate::realtime::devices::DeviceService;
 use artisdash_dsp::{
     generate_signal, measure_interleaved, process_wav_buffer, read_wav_file, write_wav_file,
     AtomicDspParams, AudioMetrics, BiquadCoeffs, DspParams, TestSignal, WavBuffer,
@@ -71,6 +72,7 @@ pub struct AppState {
     pub loaded: RwLock<Option<(WavInfo, WavBuffer)>>,
     pub processed: RwLock<Option<(WavBuffer, WavComparisonReport)>>,
     pub playback: PlaybackController,
+    pub device_service: DeviceService,
 }
 
 impl AppState {
@@ -86,6 +88,7 @@ impl AppState {
             loaded: RwLock::new(None),
             processed: RwLock::new(None),
             playback: PlaybackController::new(),
+            device_service: DeviceService::start(),
         }
     }
 

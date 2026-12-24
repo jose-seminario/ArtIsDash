@@ -3,6 +3,10 @@ use crate::error::AppError;
 use crate::playback::cpal_output::OutputDeviceInfo;
 use crate::playback::engine::PlaybackSource;
 use crate::playback::{PlaybackAction, PlaybackStatus};
+use crate::realtime::devices::{
+    DefaultRole, DeviceError, DeviceServiceStatus, DiscoveredEndpoint,
+};
+use crate::realtime::EndpointDirection;
 use crate::state::{
     AppState, DemoSignalKind, EngineStatus, EqCurveResponse, ExportResult, WavInfo,
 };
@@ -133,4 +137,33 @@ pub fn playback_control(
 #[tauri::command]
 pub fn get_playback_status(state: State<'_, Arc<AppState>>) -> PlaybackStatus {
     state.playback.status()
+}
+
+#[tauri::command]
+pub fn wasapi_list_endpoints(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<DiscoveredEndpoint>, DeviceError> {
+    state.device_service.endpoints()
+}
+
+#[tauri::command]
+pub fn wasapi_get_default_endpoint(
+    direction: EndpointDirection,
+    role: DefaultRole,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<DiscoveredEndpoint>, DeviceError> {
+    state.device_service.default_endpoint(direction, role)
+}
+
+#[tauri::command]
+pub fn wasapi_get_endpoint_capabilities(
+    endpoint_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DiscoveredEndpoint, DeviceError> {
+    state.device_service.endpoint_by_id(&endpoint_id)
+}
+
+#[tauri::command]
+pub fn wasapi_device_service_status(state: State<'_, Arc<AppState>>) -> DeviceServiceStatus {
+    state.device_service.status()
 }

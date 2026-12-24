@@ -1,6 +1,7 @@
 pub mod asrc;
 pub mod backend;
 pub mod buffer;
+pub mod devices;
 pub mod drift;
 pub mod routing;
 pub mod simulation;
