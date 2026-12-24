@@ -181,9 +181,7 @@ impl Drop for DeviceService {
 
 #[cfg(windows)]
 fn run_supervisor(shared: Arc<SharedSnapshot>, rx: mpsc::Receiver<SupervisorCmd>) {
-    use crate::realtime::devices::enumeration::{
-        create_enumerator, enumerate_all_endpoints, ComApartmentGuard,
-    };
+    use crate::realtime::devices::enumeration::{create_enumerator, ComApartmentGuard};
     use crate::realtime::devices::notifications::win::WasapiNotificationClient;
 
     shared.running.store(true, Ordering::Release);
@@ -290,10 +288,7 @@ fn perform_enumeration(
 #[cfg(not(windows))]
 fn run_supervisor(shared: Arc<SharedSnapshot>, rx: mpsc::Receiver<SupervisorCmd>) {
     shared.running.store(true, Ordering::Release);
-    record_error(
-        &shared,
-        DeviceError::UnsupportedPlatform.to_string(),
-    );
+    record_error(&shared, DeviceError::UnsupportedPlatform.to_string());
     while let Ok(cmd) = rx.recv() {
         if matches!(cmd, SupervisorCmd::Stop) {
             break;

@@ -203,7 +203,9 @@ fn read_device_id(device: &IMMDevice) -> Result<String, DeviceError> {
         unsafe { device.GetId() }.map_err(|e| map_win_error("IMMDevice::GetId", &e))?;
     let _guard = CoTaskMemGuard(raw_id.0.cast());
     if raw_id.is_null() {
-        return Err(DeviceError::InvalidFormat("IMMDevice::GetId devolvio null".into()));
+        return Err(DeviceError::InvalidFormat(
+            "IMMDevice::GetId devolvio null".into(),
+        ));
     }
     // SAFETY: el puntero es no nulo y terminado en NUL segun contrato COM de `IMMDevice::GetId`.
     unsafe { raw_id.to_string() }

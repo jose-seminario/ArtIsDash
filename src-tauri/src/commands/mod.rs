@@ -3,9 +3,7 @@ use crate::error::AppError;
 use crate::playback::cpal_output::OutputDeviceInfo;
 use crate::playback::engine::PlaybackSource;
 use crate::playback::{PlaybackAction, PlaybackStatus};
-use crate::realtime::devices::{
-    DefaultRole, DeviceError, DeviceServiceStatus, DiscoveredEndpoint,
-};
+use crate::realtime::devices::{DefaultRole, DeviceError, DeviceServiceStatus, DiscoveredEndpoint};
 use crate::realtime::EndpointDirection;
 use crate::state::{
     AppState, DemoSignalKind, EngineStatus, EqCurveResponse, ExportResult, WavInfo,
