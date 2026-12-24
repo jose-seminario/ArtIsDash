@@ -9,7 +9,7 @@ use windows::core::{Error as WinError, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, IAudioClient,
-    IAudioClient3, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator,
+    IAudioClient3, IMMDevice, IMMDeviceEnumerator, IMMEndpoint, MMDeviceEnumerator, DEVICE_STATE,
     DEVICE_STATEMASK_ALL, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
@@ -77,8 +77,9 @@ pub fn enumerate_all_endpoints(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<Vec<DiscoveredEndpoint>, DeviceError> {
     let default_map = collect_default_roles(enumerator);
+    let mask = DEVICE_STATE(DEVICE_STATEMASK_ALL);
     // SAFETY: `EnumAudioEndpoints` devuelve una coleccion COM valida sobre el enumerador vivo.
-    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATEMASK_ALL) }
+    let collection = unsafe { enumerator.EnumAudioEndpoints(eRender, mask) }
         .map_err(|e| map_win_error("EnumAudioEndpoints(eRender)", &e))?;
     let mut results = Vec::new();
     collect_from_collection(
@@ -89,7 +90,7 @@ pub fn enumerate_all_endpoints(
     )?;
 
     // SAFETY: misma consulta de solo lectura para endpoints de captura.
-    let cap_collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATEMASK_ALL) }
+    let cap_collection = unsafe { enumerator.EnumAudioEndpoints(eCapture, mask) }
         .map_err(|e| map_win_error("EnumAudioEndpoints(eCapture)", &e))?;
     collect_from_collection(
         &cap_collection,
