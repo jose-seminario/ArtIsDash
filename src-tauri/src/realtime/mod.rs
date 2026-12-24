@@ -1,6 +1,7 @@
 pub mod asrc;
 pub mod backend;
 pub mod buffer;
+pub mod capture;
 pub mod devices;
 pub mod drift;
 pub mod routing;
@@ -11,6 +12,11 @@ pub mod types;
 pub use asrc::{AdaptiveResampler, AsrcConfig, AsrcError, MAX_ASRC_CHANNELS};
 pub use backend::AudioBackend;
 pub use buffer::{audio_ring_buffer, AudioRingConsumer, AudioRingProducer, BufferMetrics};
+pub use capture::{
+    AtomicCaptureTelemetry, BackoffPolicy, CaptureConfig, CaptureEngine, CaptureError,
+    CaptureErrorKind, CaptureMode, CapturePacketProcessor, CaptureState, CaptureTelemetrySnapshot,
+    PacketConversionStats, SampleLayout,
+};
 pub use drift::{corrected_ratio_from, ClockDriftController, DriftControllerConfig, DriftStep};
 pub use routing::RoutingGuard;
 pub use simulation::{run_drift_simulation, DriftSimulationConfig, DriftSimulationResult};

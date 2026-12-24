@@ -95,6 +95,12 @@ impl DeviceService {
         }
     }
 
+    /// Devuelve la senal lock-free de notificaciones para que el hilo de captura
+    /// pueda solicitar una re-enumeracion ante desconexion sin enumerar ni bloquear.
+    pub fn notification_signal(&self) -> Arc<NotificationSignal> {
+        Arc::clone(&self.shared.signal)
+    }
+
     pub fn endpoints(&self) -> Result<Vec<DiscoveredEndpoint>, DeviceError> {
         let list = self
             .shared

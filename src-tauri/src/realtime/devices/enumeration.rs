@@ -52,7 +52,7 @@ impl Drop for ComApartmentGuard {
     }
 }
 
-struct CoTaskMemGuard(*mut c_void);
+pub(crate) struct CoTaskMemGuard(pub(crate) *mut c_void);
 
 impl Drop for CoTaskMemGuard {
     fn drop(&mut self) {
@@ -198,7 +198,7 @@ fn inspect_device(
     })
 }
 
-fn read_device_id(device: &IMMDevice) -> Result<String, DeviceError> {
+pub(crate) fn read_device_id(device: &IMMDevice) -> Result<String, DeviceError> {
     // SAFETY: `GetId` devuelve un `PWSTR` asignado con `CoTaskMemAlloc` que se libera con `CoTaskMemGuard`.
     let raw_id: PWSTR =
         unsafe { device.GetId() }.map_err(|e| map_win_error("IMMDevice::GetId", &e))?;
@@ -213,7 +213,7 @@ fn read_device_id(device: &IMMDevice) -> Result<String, DeviceError> {
         .map_err(|e| DeviceError::InvalidFormat(format!("ID UTF-16 invalido: {e}")))
 }
 
-fn query_direction(device: &IMMDevice) -> Option<EndpointDirection> {
+pub(crate) fn query_direction(device: &IMMDevice) -> Option<EndpointDirection> {
     let ep: IMMEndpoint = windows::core::Interface::cast(device).ok()?;
     // SAFETY: `GetDataFlow` solo lee la direccion del endpoint COM valido.
     let flow: EDataFlow = unsafe { ep.GetDataFlow() }.ok()?;
@@ -311,8 +311,13 @@ fn query_mix_and_periods(
     (mix_format, mix_source, mix_err, periods)
 }
 
-fn parse_waveformat_ptr(ptr: *const WAVEFORMATEX) -> Result<MixFormatInfo, DeviceError> {
-    // SAFETY: `ptr` es no nulo y proviene de `IAudioClient::GetMixFormat()`.
+pub(crate) fn parse_waveformat_ptr(ptr: *const WAVEFORMATEX) -> Result<MixFormatInfo, DeviceError> {
+    if ptr.is_null() {
+        return Err(DeviceError::InvalidFormat(
+            "puntero WAVEFORMATEX nulo".into(),
+        ));
+    }
+    // SAFETY: `ptr` fue verificado no nulo y proviene de `IAudioClient::GetMixFormat()`.
     // Usamos `read_unaligned` porque los buffers de formato COM pueden no estar alineados.
     let base: WAVEFORMATEX = unsafe { std::ptr::read_unaligned(ptr) };
     let (valid_bits, channel_mask, subformat_guid) =
