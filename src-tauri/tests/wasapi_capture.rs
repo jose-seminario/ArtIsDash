@@ -17,7 +17,14 @@ use std::time::Duration;
 fn converts_f32_pcm16_pcm24_packed_pcm24_in_32_and_pcm32_accurately() {
     // 1. IEEE Float 32 estereo con NaN/+Inf/-Inf sanitizados a 0.0.
     let f32_layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
-    let src_vals = [0.25_f32, -0.5_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.75];
+    let src_vals = [
+        0.25_f32,
+        -0.5_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.75,
+    ];
     let mut raw = Vec::new();
     for v in src_vals {
         raw.extend_from_slice(&v.to_le_bytes());
@@ -94,7 +101,9 @@ fn multichannel_6ch_preserves_order_and_rejects_invalid_layouts() {
         CapturePacketProcessor::new(layout, 2, producer, Arc::clone(&telemetry)).unwrap();
 
     // Paquete de 4 frames con scratch de 2 frames -> prueba particion alineada por frame.
-    let pushed = processor.process_packet(&raw, frames, false, false).unwrap();
+    let pushed = processor
+        .process_packet(&raw, frames, false, false)
+        .unwrap();
     assert_eq!(pushed, frames);
 
     let mut read_buf = vec![0.0_f32; frames * 6];
@@ -170,7 +179,10 @@ fn ring_buffer_overrun_preserves_unread_samples_and_counts_accurately() {
         first.extend_from_slice(&(f as f32).to_le_bytes());
         first.extend_from_slice(&(-(f as f32)).to_le_bytes());
     }
-    assert_eq!(processor.process_packet(&first, 4, false, false).unwrap(), 4);
+    assert_eq!(
+        processor.process_packet(&first, 4, false, false).unwrap(),
+        4
+    );
 
     // Segundo paquete cuando el SPSC ya esta lleno -> no sobrescribe y cuenta overrun.
     let mut second = Vec::new();
@@ -178,7 +190,10 @@ fn ring_buffer_overrun_preserves_unread_samples_and_counts_accurately() {
         second.extend_from_slice(&(f as f32).to_le_bytes());
         second.extend_from_slice(&(-(f as f32)).to_le_bytes());
     }
-    assert_eq!(processor.process_packet(&second, 2, false, false).unwrap(), 0);
+    assert_eq!(
+        processor.process_packet(&second, 2, false, false).unwrap(),
+        0
+    );
 
     let mut read_buf = vec![0.0_f32; 8];
     assert_eq!(consumer.pop_frames(&mut read_buf), 4);
@@ -189,7 +204,9 @@ fn ring_buffer_overrun_preserves_unread_samples_and_counts_accurately() {
     assert_eq!(snap.overruns, 1);
 
     // Paquete truncado debe devolver error y contabilizarlo.
-    assert!(processor.process_packet(&[0_u8; 4], 2, false, false).is_err());
+    assert!(processor
+        .process_packet(&[0_u8; 4], 2, false, false)
+        .is_err());
     assert_eq!(telemetry.snapshot(Some(&metrics)).errors, 1);
 
     // Paquete multi-bloque truncado (scratch=8, solicitado=12 frames, bytes insuficientes):

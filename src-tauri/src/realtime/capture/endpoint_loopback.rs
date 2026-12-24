@@ -370,15 +370,21 @@ mod tests {
 
         assert_eq!(select_drain_outcome(Ok(64), Ok(())).unwrap(), 64);
         assert_eq!(
-            select_drain_outcome(Err(proc_err.clone()), Err(disc_err)).unwrap_err().kind,
+            select_drain_outcome(Err(proc_err.clone()), Err(disc_err))
+                .unwrap_err()
+                .kind,
             CaptureErrorKind::DeviceDisconnected
         );
         assert_eq!(
-            select_drain_outcome(Err(proc_err.clone()), Err(ooo_err.clone())).unwrap_err().kind,
+            select_drain_outcome(Err(proc_err.clone()), Err(ooo_err.clone()))
+                .unwrap_err()
+                .kind,
             CaptureErrorKind::BufferError
         );
         assert_eq!(
-            select_drain_outcome(Err(proc_err), Ok(())).unwrap_err().kind,
+            select_drain_outcome(Err(proc_err), Ok(()))
+                .unwrap_err()
+                .kind,
             CaptureErrorKind::BufferError
         );
         assert_eq!(

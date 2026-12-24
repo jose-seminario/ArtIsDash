@@ -323,7 +323,9 @@ impl CapturePacketProcessor {
                 }
             };
 
-            let pushed = self.producer.push_frames(&self.scratch[..stats.samples_written]);
+            let pushed = self
+                .producer
+                .push_frames(&self.scratch[..stats.samples_written]);
             total_pushed += pushed;
             total_non_finite += stats.non_finite_sanitized;
             remaining -= chunk_frames;
