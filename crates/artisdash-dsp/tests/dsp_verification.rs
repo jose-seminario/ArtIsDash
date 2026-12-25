@@ -1305,3 +1305,173 @@ fn rt_enforces_minimum_smoothing_and_preserves_active_crossfade() {
     assert!(!rt.band(0).unwrap().is_crossfading());
     assert_eq!(rt.band(0).unwrap().active_kind(), FilterKind::HighPass);
 }
+
+#[test]
+fn biquad_reset_during_crossfade_promotes_alt_kind_and_syncs_state() {
+    let sine = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.4,
+        },
+        SR,
+        2,
+        256,
+    );
+    let mut p = DspParams {
+        smoothing_ms: 10.0,
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.5,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: disabled_limiter(),
+        ..DspParams::default()
+    };
+    let mut rt = DspEngine::new_realtime(SR, 2, p).unwrap();
+    let mut out = vec![0.0_f32; sine.len()];
+    rt.process_interleaved_rt(&sine, &mut out).unwrap();
+
+    p.eq_bands[0].kind = FilterKind::LowPass;
+    p.eq_bands[0].freq_hz = 700.0;
+    p.eq_bands[0].gain_db = 0.0;
+    rt.set_params_rt(p);
+
+    let partial = 64 * 2;
+    rt.process_interleaved_rt(&sine[..partial], &mut out[..partial])
+        .unwrap();
+    assert!(rt.band(0).unwrap().is_crossfading());
+    assert_eq!(rt.band(0).unwrap().active_kind(), FilterKind::Peak);
+    assert_eq!(rt.band(0).unwrap().pending_kind(), None);
+
+    rt.reset();
+
+    let band0 = rt.band(0).unwrap();
+    assert_eq!(band0.active_kind(), FilterKind::LowPass);
+    assert!(!band0.is_crossfading());
+    assert_eq!(band0.pending_kind(), None);
+
+    // La respuesta tras reset debe coincidir con un filtro LowPass en estado limpio.
+    let silence = vec![0.0_f32; 32 * 2];
+    let mut zero_out = vec![1.0_f32; 32 * 2];
+    rt.process_interleaved_rt(&silence, &mut zero_out).unwrap();
+    assert!(zero_out.iter().all(|&s| s == 0.0));
+
+    // Verificacion numerica exacta de coeficientes promovidos (`alt_kind`).
+    let base_eq = EqBandParams {
+        enabled: true,
+        kind: FilterKind::Peak,
+        freq_hz: 1000.0,
+        gain_db: 6.0,
+        q: 1.5,
+    };
+    let mut band = artisdash_dsp::BiquadBand::new(base_eq, f64::from(SR), 2, 10.0);
+    let mut lp_eq = base_eq;
+    lp_eq.kind = FilterKind::LowPass;
+    band.set_target(lp_eq);
+    assert!(band.is_crossfading());
+    band.reset();
+    let fresh_lp = artisdash_dsp::BiquadBand::new(lp_eq, f64::from(SR), 2, 10.0);
+    assert_eq!(band.active_kind(), FilterKind::LowPass);
+    let c = band.coeffs();
+    let e = fresh_lp.coeffs();
+    assert!((c.b0 - e.b0).abs() < 1e-12);
+    assert!((c.b1 - e.b1).abs() < 1e-12);
+    assert!((c.b2 - e.b2).abs() < 1e-12);
+    assert!((c.a1 - e.a1).abs() < 1e-12);
+    assert!((c.a2 - e.a2).abs() < 1e-12);
+}
+
+#[test]
+fn biquad_reset_with_pending_kind_promotes_pending_kind_and_clears_crossfade() {
+    let sine = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.4,
+        },
+        SR,
+        2,
+        256,
+    );
+    let mut p = DspParams {
+        smoothing_ms: 10.0,
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.5,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: disabled_limiter(),
+        ..DspParams::default()
+    };
+    let mut rt = DspEngine::new_realtime(SR, 2, p).unwrap();
+    let mut out = vec![0.0_f32; sine.len()];
+    rt.process_interleaved_rt(&sine, &mut out).unwrap();
+
+    p.eq_bands[0].kind = FilterKind::LowPass;
+    rt.set_params_rt(p);
+    let partial = 64 * 2;
+    rt.process_interleaved_rt(&sine[..partial], &mut out[..partial])
+        .unwrap();
+    assert!(rt.band(0).unwrap().is_crossfading());
+
+    p.eq_bands[0].kind = FilterKind::HighPass;
+    rt.set_params_rt(p);
+    assert_eq!(
+        rt.band(0).unwrap().pending_kind(),
+        Some(FilterKind::HighPass)
+    );
+
+    rt.reset();
+
+    let band0 = rt.band(0).unwrap();
+    assert_eq!(band0.active_kind(), FilterKind::HighPass);
+    assert!(!band0.is_crossfading());
+    assert_eq!(band0.pending_kind(), None);
+
+    // Con estados reiniciados y silencio de entrada, la salida debe permanecer en cero exacto.
+    let silence = vec![0.0_f32; 32 * 2];
+    let mut zero_out = vec![1.0_f32; 32 * 2];
+    rt.process_interleaved_rt(&silence, &mut zero_out).unwrap();
+    assert!(zero_out.iter().all(|&s| s == 0.0));
+
+    // Verificacion numerica exacta de coeficientes promovidos (`pending_kind`).
+    let base_eq = EqBandParams {
+        enabled: true,
+        kind: FilterKind::Peak,
+        freq_hz: 1000.0,
+        gain_db: 6.0,
+        q: 1.5,
+    };
+    let mut band = artisdash_dsp::BiquadBand::new(base_eq, f64::from(SR), 2, 10.0);
+    let mut lp_eq = base_eq;
+    lp_eq.kind = FilterKind::LowPass;
+    let mut hp_eq = base_eq;
+    hp_eq.kind = FilterKind::HighPass;
+    band.set_target(lp_eq);
+    band.set_target(hp_eq);
+    assert!(band.is_crossfading());
+    assert_eq!(band.pending_kind(), Some(FilterKind::HighPass));
+    band.reset();
+    let fresh_hp = artisdash_dsp::BiquadBand::new(hp_eq, f64::from(SR), 2, 10.0);
+    assert_eq!(band.active_kind(), FilterKind::HighPass);
+    assert_eq!(band.pending_kind(), None);
+    assert!(!band.is_crossfading());
+    let c = band.coeffs();
+    let e = fresh_hp.coeffs();
+    assert!((c.b0 - e.b0).abs() < 1e-12);
+    assert!((c.b1 - e.b1).abs() < 1e-12);
+    assert!((c.b2 - e.b2).abs() < 1e-12);
+    assert!((c.a1 - e.a1).abs() < 1e-12);
+    assert!((c.a2 - e.a2).abs() < 1e-12);
+}

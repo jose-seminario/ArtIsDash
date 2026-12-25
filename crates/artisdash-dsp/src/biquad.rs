@@ -329,6 +329,15 @@ impl BiquadBand {
     }
 
     pub fn reset(&mut self) {
+        if let Some(pending) = self.pending_kind.take() {
+            self.kind = pending;
+            self.recompute_coeffs();
+        } else if self.xfading {
+            self.kind = self.alt_kind;
+            self.coeffs = self.alt_coeffs;
+        }
+        self.alt_kind = self.kind;
+        self.alt_coeffs = self.coeffs;
         self.reset_active_states();
         for state in &mut self.alt_states {
             *state = ChannelState::default();
