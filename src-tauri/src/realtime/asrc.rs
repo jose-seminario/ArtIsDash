@@ -1,4 +1,4 @@
-use crate::realtime::buffer::AudioRingConsumer;
+use crate::realtime::buffer::{AudioRingConsumer, ExactPopError};
 use crate::realtime::drift::corrected_ratio_from;
 use rubato::{
     Resampler, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
@@ -161,6 +161,10 @@ impl AdaptiveResampler {
         })
     }
 
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     pub fn nominal_ratio(&self) -> f64 {
         self.nominal_ratio
     }
@@ -228,14 +232,32 @@ impl AdaptiveResampler {
     /// Intenta extraer `input_frames_next()` frames del ring buffer SPSC y procesar un bloque
     /// de salida fijo sin asignaciones en heap, sin locks y sin `unsafe`.
     ///
-    /// - Si `available_frames() < input_frames_next()`, no consume nada, no incrementa
-    ///   `underruns` en `BufferMetrics`, no altera `out_interleaved` y no corrompe el estado
-    ///   interno de `rubato`.
-    /// - Valida canales, tamano de salida y cota `max_input_frames` antes de indexar buffers.
+    /// Delega en `try_process_from_ring_bounded()` usando la disponibilidad leida en este
+    /// instante. Cuando el llamador deba respetar una fotografia `C1` tomada antes de
+    /// consultar `SPSC_in_markers`, debe llamar directamente a `try_process_from_ring_bounded()`.
     pub fn try_process_from_ring(
         &mut self,
         consumer: &mut AudioRingConsumer,
         out_interleaved: &mut [f32],
+    ) -> Result<AsrcProcessStatus, AsrcError> {
+        let available = consumer.available_frames();
+        self.try_process_from_ring_bounded(consumer, out_interleaved, available)
+    }
+
+    /// Variante acotada de `try_process_from_ring()` que NO vuelve a consultar
+    /// `consumer.available_frames()` internamente.
+    ///
+    /// Garantiza que nunca se consuman mas de `available_frames_snapshot` frames
+    /// (por ejemplo, la fotografia `C1` recortada por una frontera `SegmentBoundary`).
+    /// - Si `available_frames_snapshot < input_frames_next()`, no consume nada, no rellena
+    ///   con ceros, no modifica `out_interleaved` y no altera el estado sinc de `rubato`.
+    /// - Conserva todas las validaciones de buffer, canales, `max_input_frames`,
+    ///   `IncompleteRead` e `IncompleteOutput`.
+    pub fn try_process_from_ring_bounded(
+        &mut self,
+        consumer: &mut AudioRingConsumer,
+        out_interleaved: &mut [f32],
+        available_frames_snapshot: usize,
     ) -> Result<AsrcProcessStatus, AsrcError> {
         let required_out = self
             .output_chunk_frames
@@ -263,23 +285,36 @@ impl AdaptiveResampler {
             });
         }
 
-        let available = consumer.available_frames();
-        if available < needed_in {
+        if available_frames_snapshot < needed_in {
             return Ok(AsrcProcessStatus::InsufficientInput {
                 needed: needed_in,
-                available,
+                available: available_frames_snapshot,
             });
         }
 
         let in_samples = needed_in.checked_mul(self.channels).ok_or_else(|| {
             AsrcError::Resampler("overflow calculando muestras de entrada".into())
         })?;
-        let read = consumer.pop_frames(&mut self.scratch_interleaved[..in_samples]);
-        if read != needed_in {
-            return Err(AsrcError::IncompleteRead {
-                expected: needed_in,
-                actual: read,
-            });
+        match consumer.pop_frames_exact(&mut self.scratch_interleaved[..in_samples]) {
+            Ok(read) if read == needed_in => {}
+            Ok(read) => {
+                return Err(AsrcError::IncompleteRead {
+                    expected: needed_in,
+                    actual: read,
+                });
+            }
+            Err(ExactPopError::InsufficientFrames { available, .. }) => {
+                return Err(AsrcError::IncompleteRead {
+                    expected: needed_in,
+                    actual: available,
+                });
+            }
+            Err(ExactPopError::InvalidLayout { .. }) => {
+                return Err(AsrcError::ChannelMismatch {
+                    expected: self.channels,
+                    actual: consumer_channels,
+                });
+            }
         }
 
         let (consumed, written) = self.process_scratch_into(needed_in, out_interleaved)?;
@@ -380,8 +415,254 @@ impl AdaptiveResampler {
 
 #[cfg(test)]
 mod tests {
-    use super::{AdaptiveResampler, AsrcConfig, AsrcError};
+    use super::{AdaptiveResampler, AsrcConfig, AsrcError, AsrcProcessStatus};
     use crate::realtime::buffer::audio_ring_buffer;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn channels_getter_matches_configuration() {
+        for ch in [1_usize, 2, 6, 8] {
+            let asrc =
+                AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, ch, 256)).unwrap();
+            assert_eq!(asrc.channels(), ch);
+        }
+    }
+
+    #[test]
+    fn bounded_processes_when_sufficient_and_preserves_output_and_sinc_when_insufficient() {
+        let total_frames = 2048_usize;
+        let mut signal = vec![0.0_f32; total_frames * 2];
+        for f in 0..total_frames {
+            let s =
+                (0.5 * (2.0 * std::f64::consts::PI * 500.0 * (f as f64) / 44_100.0).sin()) as f32;
+            signal[f * 2] = s;
+            signal[f * 2 + 1] = -s;
+        }
+
+        let mut ref_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+        let mut test_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+        let (mut ref_prod, mut ref_cons, _) = audio_ring_buffer(4096, 2).unwrap();
+        let (mut test_prod, mut test_cons, test_metrics) = audio_ring_buffer(4096, 2).unwrap();
+        assert_eq!(ref_prod.push_frames(&signal), total_frames);
+        assert_eq!(test_prod.push_frames(&signal), total_frames);
+
+        let n1 = test_asrc.input_frames_next();
+        let sentinel = 0.31415_f32;
+        let mut ref_out = vec![0.0_f32; 256 * 2];
+        let mut test_out = vec![sentinel; 256 * 2];
+
+        // Fotografia menor que `n1` aunque el ring si tenga frames: NO debe consumir ni mutar.
+        let status = test_asrc
+            .try_process_from_ring_bounded(&mut test_cons, &mut test_out, n1 - 1)
+            .unwrap();
+        assert_eq!(
+            status,
+            AsrcProcessStatus::InsufficientInput {
+                needed: n1,
+                available: n1 - 1
+            }
+        );
+        assert_eq!(test_cons.available_frames(), total_frames);
+        assert_eq!(test_metrics.frames_read(), 0);
+        assert!(test_out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+
+        // Con fotografia suficiente, procesa identico bit a bit a la referencia continua.
+        let r1 = ref_asrc
+            .try_process_from_ring_bounded(&mut ref_cons, &mut ref_out, n1)
+            .unwrap();
+        let t1 = test_asrc
+            .try_process_from_ring_bounded(&mut test_cons, &mut test_out, n1)
+            .unwrap();
+        assert_eq!(
+            r1,
+            AsrcProcessStatus::Processed {
+                consumed: n1,
+                written: 256
+            }
+        );
+        assert_eq!(r1, t1);
+        for (&a, &b) in ref_out.iter().zip(test_out.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn bounded_never_consumes_frames_published_after_c1_snapshot() {
+        let mut asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, 2, 256)).unwrap();
+        let needed = asrc.input_frames_next();
+        let old_frames = needed - 10;
+        let (mut prod, mut cons, metrics) = audio_ring_buffer(4096, 2).unwrap();
+
+        let (step1_tx, step1_rx) = mpsc::sync_channel::<()>(0);
+        let (step2_tx, step2_rx) = mpsc::sync_channel::<()>(0);
+
+        // Hilo productor determinista (sin sleeps).
+        let prod_handle = thread::spawn(move || {
+            let old = vec![0.25_f32; old_frames * 2];
+            assert_eq!(prod.push_frames(&old), old_frames);
+            step1_tx.send(()).unwrap();
+
+            // Espera a que el consumidor haya tomado C1 antes de publicar frames nuevos.
+            step2_rx.recv().unwrap();
+            let new_frames = vec![0.75_f32; needed * 2];
+            assert_eq!(prod.push_frames(&new_frames), needed);
+        });
+
+        step1_rx.recv().unwrap();
+        let c1_snapshot = cons.available_frames();
+        assert_eq!(c1_snapshot, old_frames);
+
+        // Desbloquear al productor para que publique frames nuevos ANTES de llamar a ASRC.
+        step2_tx.send(()).unwrap();
+        prod_handle.join().unwrap();
+
+        // El ring ya tiene `old_frames + needed` (> `needed`), pero C1 fue `old_frames`.
+        assert_eq!(cons.available_frames(), old_frames + needed);
+
+        let sentinel = -0.625_f32;
+        let mut out = vec![sentinel; 256 * 2];
+        let res = asrc
+            .try_process_from_ring_bounded(&mut cons, &mut out, c1_snapshot)
+            .unwrap();
+        assert_eq!(
+            res,
+            AsrcProcessStatus::InsufficientInput {
+                needed,
+                available: c1_snapshot
+            }
+        );
+        assert_eq!(cons.available_frames(), old_frames + needed);
+        assert_eq!(metrics.frames_read(), 0);
+        assert_eq!(metrics.underruns(), 0);
+        assert!(out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+    }
+
+    #[test]
+    fn bounded_reports_incomplete_read_when_snapshot_exceeds_real_frames() {
+        let mut asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, 2, 256)).unwrap();
+        let needed = asrc.input_frames_next();
+        let (mut prod, mut cons, metrics) = audio_ring_buffer(2048, 2).unwrap();
+        let partial = needed - 4;
+        assert_eq!(prod.push_frames(&vec![0.1_f32; partial * 2]), partial);
+
+        let scratch_sentinel = -0.444_f32;
+        asrc.scratch_interleaved.fill(scratch_sentinel);
+        let sentinel = 0.5_f32;
+        let mut out = vec![sentinel; 256 * 2];
+        let err = asrc
+            .try_process_from_ring_bounded(&mut cons, &mut out, needed)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AsrcError::IncompleteRead {
+                expected,
+                actual
+            } if expected == needed && actual == partial
+        ));
+        // Operacion all-or-nothing: cero frames consumidos, metricas intactas y buffers intactos.
+        assert_eq!(cons.available_frames(), partial);
+        assert_eq!(metrics.frames_read(), 0);
+        assert_eq!(metrics.underruns(), 0);
+        assert!(asrc
+            .scratch_interleaved
+            .iter()
+            .all(|&s| s.to_bits() == scratch_sentinel.to_bits()));
+        assert!(out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+    }
+
+    #[test]
+    fn bounded_preserves_sinc_and_output_across_incomplete_read_after_first_block() {
+        let total_frames = 4096_usize;
+        let mut signal = vec![0.0_f32; total_frames * 2];
+        for f in 0..total_frames {
+            let s =
+                (0.45 * (2.0 * std::f64::consts::PI * 750.0 * (f as f64) / 44_100.0).sin()) as f32;
+            signal[f * 2] = s;
+            signal[f * 2 + 1] = -s;
+        }
+
+        let mut ref_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+        let mut test_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+        let (mut ref_prod, mut ref_cons, _) = audio_ring_buffer(8192, 2).unwrap();
+        let (mut test_prod, mut test_cons, test_metrics) = audio_ring_buffer(8192, 2).unwrap();
+        assert_eq!(ref_prod.push_frames(&signal), total_frames);
+
+        // Procesar primer bloque `n1` para poblar la historia real del filtro sinc.
+        let n1 = test_asrc.input_frames_next();
+        assert_eq!(test_prod.push_frames(&signal[..n1 * 2]), n1);
+        let mut ref_out = vec![0.0_f32; 256 * 2];
+        let mut test_out = vec![0.0_f32; 256 * 2];
+        assert_eq!(
+            ref_asrc
+                .try_process_from_ring_bounded(&mut ref_cons, &mut ref_out, n1)
+                .unwrap(),
+            AsrcProcessStatus::Processed {
+                consumed: n1,
+                written: 256
+            }
+        );
+        assert_eq!(
+            test_asrc
+                .try_process_from_ring_bounded(&mut test_cons, &mut test_out, n1)
+                .unwrap(),
+            AsrcProcessStatus::Processed {
+                consumed: n1,
+                written: 256
+            }
+        );
+
+        // Alimentar `n2 - 5` frames y forzar `IncompleteRead` con un snapshot inflado (`n2`).
+        let n2 = test_asrc.input_frames_next();
+        let partial = n2 - 5;
+        assert_eq!(
+            test_prod.push_frames(&signal[n1 * 2..(n1 + partial) * 2]),
+            partial
+        );
+        let sentinel = 0.222_f32;
+        test_out.fill(sentinel);
+        let err = test_asrc
+            .try_process_from_ring_bounded(&mut test_cons, &mut test_out, n2)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AsrcError::IncompleteRead { expected, actual } if expected == n2 && actual == partial
+        ));
+        assert_eq!(test_cons.available_frames(), partial);
+        assert_eq!(test_metrics.frames_read(), n1 as u64);
+        assert_eq!(test_metrics.underruns(), 0);
+        assert!(test_out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+
+        // Completar los frames restantes y comprobar continuidad sinc bit-exacta en n2 y n3.
+        let rest_start = n1 + partial;
+        assert_eq!(
+            test_prod.push_frames(&signal[rest_start * 2..]),
+            total_frames - rest_start
+        );
+        for _ in 0..2 {
+            let n = test_asrc.input_frames_next();
+            let r = ref_asrc
+                .try_process_from_ring_bounded(&mut ref_cons, &mut ref_out, n)
+                .unwrap();
+            let t = test_asrc
+                .try_process_from_ring_bounded(&mut test_cons, &mut test_out, n)
+                .unwrap();
+            assert_eq!(r, t);
+            for (&a, &b) in ref_out.iter().zip(test_out.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "continuidad sinc rota tras IncompleteRead"
+                );
+            }
+        }
+    }
 
     #[test]
     fn rejects_needed_in_exceeding_max_input_frames_without_consuming() {
