@@ -272,6 +272,54 @@ impl SharedPeriodCapabilities {
             note: Some(reason.into()),
         }
     }
+
+    /// Indica si se obtuvieron mediante API directa (`FieldSource::DirectApi`) todos los
+    /// periodos compartidos y estos cumplen todas las reglas de validez:
+    ///
+    /// - Los cuatro periodos deben proceder de `FieldSource::DirectApi`.
+    /// - Los cuatro valores deben estar presentes (`Some`) y ser mayores que cero.
+    /// - Debe cumplirse `fundamental <= min <= default <= max`.
+    /// - Los periodos `min`, `default` y `max` deben ser multiplos exactos de `fundamental`.
+    ///
+    /// Una consulta valida no implica necesariamente baja latencia: la baja latencia
+    /// compartida solo se considera disponible cuando `min_period_frames < default_period_frames`.
+    pub fn has_valid_period_query(&self) -> bool {
+        if self.source != FieldSource::DirectApi {
+            return false;
+        }
+        match (
+            self.min_period_frames,
+            self.fundamental_period_frames,
+            self.default_period_frames,
+            self.max_period_frames,
+        ) {
+            (Some(min_f), Some(fund_f), Some(def_f), Some(max_f)) => {
+                min_f > 0
+                    && fund_f > 0
+                    && def_f > 0
+                    && max_f > 0
+                    && fund_f <= min_f
+                    && min_f <= def_f
+                    && def_f <= max_f
+                    && min_f % fund_f == 0
+                    && def_f % fund_f == 0
+                    && max_f % fund_f == 0
+            }
+            _ => false,
+        }
+    }
+
+    /// Indica si la consulta de periodos es valida **y** existe un periodo compartido
+    /// estrictamente inferior al predeterminado (`min_period_frames < default_period_frames`).
+    pub fn supports_low_latency_shared(&self) -> bool {
+        if !self.has_valid_period_query() {
+            return false;
+        }
+        match (self.min_period_frames, self.default_period_frames) {
+            (Some(min_f), Some(def_f)) => min_f < def_f,
+            _ => false,
+        }
+    }
 }
 
 /// Endpoint descubierto mediante WASAPI con trazabilidad de disponibilidad de cada campo.
@@ -294,8 +342,18 @@ impl DiscoveredEndpoint {
     /// formato de mezcla esta disponible y valido.
     pub fn to_endpoint_info(&self) -> Option<EndpointInfo> {
         let mix = self.mix_format.as_ref()?;
-        let low_latency = self.shared_periods.source == FieldSource::DirectApi
-            && self.shared_periods.min_period_frames.is_some();
+        let query_valid = self.shared_periods.has_valid_period_query();
+        let low_latency = self.shared_periods.supports_low_latency_shared();
+        let (min_p, fund_p, def_p, max_p) = if query_valid {
+            (
+                self.shared_periods.min_period_frames,
+                self.shared_periods.fundamental_period_frames,
+                self.shared_periods.default_period_frames,
+                self.shared_periods.max_period_frames,
+            )
+        } else {
+            (None, None, None, None)
+        };
         Some(EndpointInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -305,11 +363,12 @@ impl DiscoveredEndpoint {
             mix_sample_rate: mix.sample_rate,
             mix_channels: mix.channels,
             mix_format: mix.sample_format,
+            supports_audio_client3_query: query_valid,
             supports_low_latency_shared: low_latency,
-            min_period_frames: self.shared_periods.min_period_frames,
-            fundamental_period_frames: self.shared_periods.fundamental_period_frames,
-            default_period_frames: self.shared_periods.default_period_frames,
-            max_period_frames: self.shared_periods.max_period_frames,
+            min_period_frames: min_p,
+            fundamental_period_frames: fund_p,
+            default_period_frames: def_p,
+            max_period_frames: max_p,
             // No se puede inferir aislamiento fisico solo desde enumeracion basica.
             is_isolated_sink: None,
         })

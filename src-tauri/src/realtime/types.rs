@@ -42,6 +42,11 @@ pub struct EndpointInfo {
     pub mix_sample_rate: u32,
     pub mix_channels: usize,
     pub mix_format: AudioSampleFormat,
+    /// `true` solo si `IAudioClient3::GetSharedModeEnginePeriod` devolvio datos validos
+    /// y coherentes (no implica por si solo un periodo inferior al predeterminado).
+    pub supports_audio_client3_query: bool,
+    /// `true` solo si la consulta de periodos es valida y ofrece un periodo compartido
+    /// estrictamente inferior al predeterminado (`min_period_frames < default_period_frames`).
     pub supports_low_latency_shared: bool,
     pub min_period_frames: Option<u32>,
     pub fundamental_period_frames: Option<u32>,

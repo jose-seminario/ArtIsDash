@@ -197,8 +197,187 @@ fn device_state_hresult_formatting_and_projection() {
     };
     let info = ep.to_endpoint_info().unwrap();
     assert!(info.is_default);
+    assert!(!info.supports_audio_client3_query);
     assert!(!info.supports_low_latency_shared);
     assert_eq!(info.is_isolated_sink, None);
+}
+
+#[test]
+fn shared_period_capabilities_distinguish_query_availability_from_real_low_latency() {
+    let make_ep = |shared_periods: SharedPeriodCapabilities| DiscoveredEndpoint {
+        id: "ep-periods".to_string(),
+        name: "Test Endpoint".to_string(),
+        name_source: FieldSource::DirectApi,
+        direction: EndpointDirection::Render,
+        state: DeviceState::Active,
+        default_roles: vec![DefaultRole::Console],
+        mix_format: Some(
+            MixFormatInfo::from_raw(RawWaveFormat {
+                format_tag: WAVE_FORMAT_IEEE_FLOAT_TAG,
+                channels: 2,
+                sample_rate: 48_000,
+                avg_bytes_per_sec: 48_000 * 8,
+                block_align: 8,
+                bits_per_sample: 32,
+                cb_size: 0,
+                valid_bits_per_sample: None,
+                channel_mask: None,
+                subformat_guid: None,
+            })
+            .unwrap(),
+        ),
+        mix_format_source: FieldSource::DirectApi,
+        mix_format_error: None,
+        shared_periods,
+    };
+
+    // 1. Min = default = 480 (con fundamental = 480 y max = 960): consulta valida, NO baja latencia.
+    let eq_periods = SharedPeriodCapabilities {
+        source: FieldSource::DirectApi,
+        min_period_frames: Some(480),
+        fundamental_period_frames: Some(480),
+        default_period_frames: Some(480),
+        max_period_frames: Some(960),
+        note: None,
+    };
+    let info_eq = make_ep(eq_periods).to_endpoint_info().unwrap();
+    assert!(info_eq.supports_audio_client3_query);
+    assert!(!info_eq.supports_low_latency_shared);
+    assert_eq!(info_eq.min_period_frames, Some(480));
+    assert_eq!(info_eq.default_period_frames, Some(480));
+
+    // 2. Min = 240, default = 480 (fundamental = 240, max = 480): consulta valida, SI baja latencia.
+    let ll_periods = SharedPeriodCapabilities {
+        source: FieldSource::DirectApi,
+        min_period_frames: Some(240),
+        fundamental_period_frames: Some(240),
+        default_period_frames: Some(480),
+        max_period_frames: Some(480),
+        note: None,
+    };
+    let info_ll = make_ep(ll_periods).to_endpoint_info().unwrap();
+    assert!(info_ll.supports_audio_client3_query);
+    assert!(info_ll.supports_low_latency_shared);
+    assert_eq!(info_ll.min_period_frames, Some(240));
+    assert_eq!(info_ll.default_period_frames, Some(480));
+
+    // 3. Caso real Realtek observado: min = fundamental = default = max = 480 -> consulta SI, baja latencia NO.
+    let realtek_periods = SharedPeriodCapabilities {
+        source: FieldSource::DirectApi,
+        min_period_frames: Some(480),
+        fundamental_period_frames: Some(480),
+        default_period_frames: Some(480),
+        max_period_frames: Some(480),
+        note: None,
+    };
+    let info_rt = make_ep(realtek_periods).to_endpoint_info().unwrap();
+    assert!(info_rt.supports_audio_client3_query);
+    assert!(!info_rt.supports_low_latency_shared);
+    assert_eq!(info_rt.max_period_frames, Some(480));
+
+    // 4. Informacion de periodos ausente (Unavailable, QueryError o campos None).
+    for missing in [
+        SharedPeriodCapabilities::unavailable("IAudioClient3 no disponible"),
+        SharedPeriodCapabilities::query_error("GetSharedModeEnginePeriod: 0x80004005"),
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(240),
+            fundamental_period_frames: Some(240),
+            default_period_frames: None,
+            max_period_frames: Some(480),
+            note: None,
+        },
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(240),
+            fundamental_period_frames: None,
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+    ] {
+        let info = make_ep(missing).to_endpoint_info().unwrap();
+        assert!(!info.supports_audio_client3_query);
+        assert!(!info.supports_low_latency_shared);
+        assert_eq!(info.min_period_frames, None);
+        assert_eq!(info.fundamental_period_frames, None);
+        assert_eq!(info.default_period_frames, None);
+        assert_eq!(info.max_period_frames, None);
+    }
+
+    // 5. Informacion invalida o inconsistente.
+    for invalid in [
+        // Cero en algun periodo.
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(0),
+            fundamental_period_frames: Some(240),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(240),
+            fundamental_period_frames: Some(0),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+        // min > default.
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(512),
+            fundamental_period_frames: Some(256),
+            default_period_frames: Some(480),
+            max_period_frames: Some(1024),
+            note: None,
+        },
+        // default > max.
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(240),
+            fundamental_period_frames: Some(240),
+            default_period_frames: Some(480),
+            max_period_frames: Some(240),
+            note: None,
+        },
+        // min < fundamental.
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(120),
+            fundamental_period_frames: Some(240),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+        // Periodo no multiplo de fundamental.
+        SharedPeriodCapabilities {
+            source: FieldSource::DirectApi,
+            min_period_frames: Some(240),
+            fundamental_period_frames: Some(128),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+        // source != DirectApi con numeros presentes.
+        SharedPeriodCapabilities {
+            source: FieldSource::QueryError,
+            min_period_frames: Some(240),
+            fundamental_period_frames: Some(240),
+            default_period_frames: Some(480),
+            max_period_frames: Some(480),
+            note: None,
+        },
+    ] {
+        let info = make_ep(invalid).to_endpoint_info().unwrap();
+        assert!(!info.supports_audio_client3_query);
+        assert!(!info.supports_low_latency_shared);
+        assert_eq!(info.min_period_frames, None);
+        assert_eq!(info.fundamental_period_frames, None);
+        assert_eq!(info.default_period_frames, None);
+        assert_eq!(info.max_period_frames, None);
+    }
 }
 
 #[test]
