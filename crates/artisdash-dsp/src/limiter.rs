@@ -16,6 +16,7 @@ pub struct PeakLimiter {
     release_coeff: f64,
     lookahead_frames: usize,
     max_lookahead_frames: usize,
+    fixed_lookahead: bool,
     delay_buf: Vec<f64>,
     write_pos: usize,
     envelope: f64,
@@ -41,6 +42,7 @@ impl PeakLimiter {
             release_coeff: 0.0,
             lookahead_frames: 0,
             max_lookahead_frames,
+            fixed_lookahead: false,
             delay_buf: vec![0.0; delay_len],
             write_pos: 0,
             envelope: 0.0,
@@ -58,13 +60,32 @@ impl PeakLimiter {
         self.ceiling_lin = db_to_linear_f64(f64::from(p.ceiling_db));
         self.attack_coeff = time_coeff(f64::from(p.attack_ms), self.sample_rate);
         self.release_coeff = time_coeff(f64::from(p.release_ms), self.sample_rate);
-        let desired_frames =
-            (f64::from(p.lookahead_ms) * 0.001 * self.sample_rate).round() as usize;
-        self.lookahead_frames = desired_frames.min(self.max_lookahead_frames);
+        if !self.fixed_lookahead {
+            let desired_frames =
+                (f64::from(p.lookahead_ms) * 0.001 * self.sample_rate).round() as usize;
+            self.lookahead_frames = desired_frames.min(self.max_lookahead_frames);
+        }
+    }
+
+    /// Bloquea `lookahead_frames` al valor actual para toda la sesion en tiempo real.
+    /// Mientras este activo, la linea de retardo avanza incluso si `enabled == false`,
+    /// garantizando latencia constante.
+    pub fn lock_lookahead_frames(&mut self) {
+        self.fixed_lookahead = true;
+    }
+
+    /// Calcula cuantos frames corresponderian a `lookahead_ms` en esta instancia.
+    pub fn lookahead_frames_for_ms(&self, lookahead_ms: f32) -> usize {
+        let ms = if lookahead_ms.is_finite() {
+            lookahead_ms.clamp(0.0, Self::MAX_LOOKAHEAD_MS as f32)
+        } else {
+            0.0
+        };
+        ((f64::from(ms) * 0.001 * self.sample_rate).round() as usize).min(self.max_lookahead_frames)
     }
 
     pub fn lookahead_frames(&self) -> usize {
-        if self.enabled {
+        if self.enabled || self.fixed_lookahead {
             self.lookahead_frames
         } else {
             0
@@ -97,6 +118,20 @@ impl PeakLimiter {
     #[inline]
     pub fn process_frame(&mut self, frame: &mut [f64]) {
         if !self.enabled {
+            if self.fixed_lookahead && self.lookahead_frames > 0 {
+                let cap_len = self.max_lookahead_frames + 1;
+                let read_pos = (self.write_pos + cap_len - self.lookahead_frames) % cap_len;
+                let write_offset = self.write_pos * self.channels;
+                let read_offset = read_pos * self.channels;
+                for (ch, sample) in frame.iter_mut().enumerate().take(self.channels) {
+                    let incoming = *sample;
+                    self.delay_buf[write_offset + ch] = incoming;
+                    *sample = self.delay_buf[read_offset + ch];
+                }
+                self.write_pos = (self.write_pos + 1) % cap_len;
+            }
+            self.envelope = 0.0;
+            self.gain = 1.0;
             self.last_gr_db = 0.0;
             return;
         }

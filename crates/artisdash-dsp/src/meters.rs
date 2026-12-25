@@ -146,6 +146,13 @@ impl MeterAccumulator {
     }
 
     pub fn reset(&mut self) {
+        self.reset_stats_keep_history();
+        self.true_peak.reset();
+    }
+
+    /// Reinicia las estadisticas acumuladas del bloque actual conservando el historial FIR
+    /// interno de `TruePeakEstimator` para mantener continuidad en fronteras de bloque.
+    pub fn reset_stats_keep_history(&mut self) {
         self.frames = 0;
         self.sample_count = 0;
         self.sum_sq = 0.0;
@@ -153,7 +160,6 @@ impl MeterAccumulator {
         self.true_peak_lin = 0.0;
         self.clipping_samples = 0;
         self.non_finite_samples = 0;
-        self.true_peak.reset();
     }
 
     #[inline]

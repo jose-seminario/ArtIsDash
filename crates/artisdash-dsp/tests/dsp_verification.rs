@@ -669,3 +669,639 @@ fn atomic_params_roundtrip_is_exact() {
     let loaded = store.load();
     assert_eq!(loaded, params);
 }
+
+#[test]
+fn output_gain_positive_feeds_limiter_and_respects_ceiling() {
+    let ceiling_db = -1.0_f32;
+    let ceiling_lin = 10.0_f64.powf(f64::from(ceiling_db) / 20.0);
+
+    // Senoide a -6.02 dBFS (amplitud 0.5) + output_gain_db = +12.0 dB => ~+5.98 dBFS antes
+    // del limitador (~6.98 dB por encima del techo de -1.0 dBFS).
+    let input = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.5,
+        },
+        SR,
+        2,
+        4096,
+    );
+    let params = DspParams {
+        bypass: false,
+        input_gain_db: 0.0,
+        output_gain_db: 12.0,
+        smoothing_ms: 0.0,
+        eq_bands: [
+            flat_band(FilterKind::LowShelf, 100.0, 0.707),
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: LimiterParams {
+            enabled: true,
+            ceiling_db,
+            attack_ms: 0.0,
+            release_ms: 60.0,
+            lookahead_ms: 1.5,
+        },
+    };
+
+    let mut engine = DspEngine::new(SR, 2, params).unwrap();
+    engine.snap_params(params);
+    let mut output = vec![0.0_f32; input.len()];
+    let report = engine.process_interleaved(&input, &mut output).unwrap();
+
+    // Tolerancia 1e-4 (~0.0009 dB) consistente con el resto de tests por redondeo f64 -> f32.
+    assert!(
+        report.output.sample_peak_lin <= ceiling_lin + 1e-4,
+        "sample_peak_lin={} excede ceiling_lin={ceiling_lin}",
+        report.output.sample_peak_lin
+    );
+    assert!(
+        report.max_gain_reduction_db > 6.5,
+        "max_gain_reduction_db={} deberia reflejar la reduccion sobre +12 dB",
+        report.max_gain_reduction_db
+    );
+}
+
+#[test]
+fn true_peak_estimator_preserves_fir_history_across_block_boundaries() {
+    let channels = 2_usize;
+    let total_frames = 512_usize;
+    let signal = generate_signal(
+        TestSignal::InterSamplePeakSine { amplitude: 1.0 },
+        SR,
+        channels,
+        total_frames,
+    );
+
+    // En bypass se preserva bit-exact la senal mientras `in_meter`/`out_meter` ejecutan FIR 4x12.
+    let params = DspParams {
+        bypass: true,
+        ..DspParams::default()
+    };
+
+    // 1. Procesamiento en un unico bloque continuo.
+    let mut single_engine = DspEngine::new(SR, channels, params).unwrap();
+    let mut single_out = vec![0.0_f32; signal.len()];
+    let single_rep = single_engine
+        .process_interleaved(&signal, &mut single_out)
+        .unwrap();
+
+    // 2. Exactamente la misma senal dividida en bloques de 8 frames (menores que los 12 taps FIR).
+    let chunk_frames = 8_usize;
+    let chunk_samples = chunk_frames * channels;
+    let mut chunked_engine = DspEngine::new(SR, channels, params).unwrap();
+    let mut chunked_out = vec![0.0_f32; signal.len()];
+    let mut max_chunk_in_tp = 0.0_f64;
+    let mut max_chunk_out_tp = 0.0_f64;
+    let mut last_chunk_out_tp = 0.0_f64;
+
+    for (in_chunk, out_chunk) in signal
+        .chunks_exact(chunk_samples)
+        .zip(chunked_out.chunks_exact_mut(chunk_samples))
+    {
+        let rep = chunked_engine
+            .process_interleaved(in_chunk, out_chunk)
+            .unwrap();
+        if rep.input.true_peak_lin > max_chunk_in_tp {
+            max_chunk_in_tp = rep.input.true_peak_lin;
+        }
+        if rep.output.true_peak_lin > max_chunk_out_tp {
+            max_chunk_out_tp = rep.output.true_peak_lin;
+        }
+        last_chunk_out_tp = rep.output.true_peak_lin;
+    }
+
+    // Al conservar el historial FIR, cada muestra recibe exactamente la misma convolucion.
+    assert!(
+        (single_rep.input.true_peak_lin - max_chunk_in_tp).abs() < 1e-12,
+        "input TP continuo={} vs bloques={max_chunk_in_tp}",
+        single_rep.input.true_peak_lin
+    );
+    assert!(
+        (single_rep.output.true_peak_lin - max_chunk_out_tp).abs() < 1e-12,
+        "output TP continuo={} vs bloques={max_chunk_out_tp}",
+        single_rep.output.true_peak_lin
+    );
+
+    // 3. Comprobar que el ultimo bloque aislado (sin historial previo) NO produce el mismo true peak
+    // que cuando se conserva el historial FIR acumulado.
+    let tail_start = signal.len() - chunk_samples;
+    let mut cold_engine = DspEngine::new(SR, channels, params).unwrap();
+    let mut cold_out = vec![0.0_f32; chunk_samples];
+    let cold_rep = cold_engine
+        .process_interleaved(&signal[tail_start..], &mut cold_out)
+        .unwrap();
+    assert!(
+        (last_chunk_out_tp - cold_rep.output.true_peak_lin).abs() > 1e-4,
+        "el historial FIR no deberia coincidir con un bloque en frio: continuo={last_chunk_out_tp}, frio={}",
+        cold_rep.output.true_peak_lin
+    );
+
+    // 4. `DspEngine::reset()` si debe limpiar el historial FIR por completo.
+    chunked_engine.reset();
+    let mut after_reset_out = vec![0.0_f32; chunk_samples];
+    let after_reset_rep = chunked_engine
+        .process_interleaved(&signal[tail_start..], &mut after_reset_out)
+        .unwrap();
+    assert!(
+        (after_reset_rep.output.true_peak_lin - cold_rep.output.true_peak_lin).abs() < 1e-12,
+        "tras reset(), el estimador debe comportarse como en frio"
+    );
+}
+
+#[test]
+fn filter_kind_crossfade_avoids_abrupt_discontinuity_and_completes() {
+    let sine = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.4,
+        },
+        SR,
+        2,
+        8192,
+    );
+
+    let base = |smoothing_ms: f32| DspParams {
+        bypass: false,
+        input_gain_db: 0.0,
+        output_gain_db: 0.0,
+        smoothing_ms,
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 9.0,
+                q: 1.5,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: disabled_limiter(),
+    };
+
+    let run_switch = |smoothing_ms: f32| {
+        let mut p = base(smoothing_ms);
+        let mut engine = DspEngine::new(SR, 2, p).unwrap();
+        engine.snap_params(p);
+        let mut out = vec![0.0_f32; sine.len()];
+
+        // Calentar estado estacionario en `Peak`.
+        let split = 2048_usize * 2;
+        engine
+            .process_interleaved(&sine[..split], &mut out[..split])
+            .unwrap();
+
+        // Cambiar FilterKind a LowPass a mitad de la senal continua.
+        p.eq_bands[0].kind = FilterKind::LowPass;
+        p.eq_bands[0].freq_hz = 600.0;
+        p.eq_bands[0].gain_db = 0.0;
+        p.eq_bands[0].q = std::f32::consts::FRAC_1_SQRT_2;
+        engine.set_params(p);
+
+        let mid_end = split + 64 * 2;
+        engine
+            .process_interleaved(&sine[split..mid_end], &mut out[split..mid_end])
+            .unwrap();
+        let mid_crossfading = engine.band(0).unwrap().is_crossfading();
+
+        engine
+            .process_interleaved(&sine[mid_end..], &mut out[mid_end..])
+            .unwrap();
+        let final_kind = engine.band(0).unwrap().active_kind();
+        let final_crossfading = engine.band(0).unwrap().is_crossfading();
+        let delta = max_sample_delta(&out, 2, 2044, 2120);
+        let out_rms = steady_state_rms_db(&out, 2, 4096);
+        let in_rms = steady_state_rms_db(&sine, 2, 4096);
+        let measured_gain = out_rms - in_rms;
+        let expected_lp = BiquadCoeffs::from_params(p.eq_bands[0], f64::from(SR))
+            .magnitude_db(1000.0, f64::from(SR));
+        assert!(out.iter().all(|s| s.is_finite()));
+        (
+            delta,
+            mid_crossfading,
+            final_kind,
+            final_crossfading,
+            measured_gain,
+            expected_lp,
+        )
+    };
+
+    let (instant_delta, inst_mid_xfade, _, _, _, _) = run_switch(0.0);
+    let (xfade_delta, xfade_mid_xfade, final_kind, final_xfade, measured_lp, expected_lp) =
+        run_switch(10.0);
+
+    assert!(!inst_mid_xfade);
+    assert!(
+        xfade_mid_xfade,
+        "el crossfade debe estar activo tras 64 frames @ 10 ms"
+    );
+    assert!(
+        !final_xfade,
+        "el crossfade debe completarse al finalizar la rampa"
+    );
+    assert_eq!(final_kind, FilterKind::LowPass);
+    assert!(
+        xfade_delta < instant_delta * 0.5,
+        "xfade_delta={xfade_delta} deberia ser < 0.5 * instant_delta={instant_delta}"
+    );
+    assert!(
+        (measured_lp - expected_lp).abs() < 0.25,
+        "tras crossfade LowPass medido={measured_lp:.3} dB vs teorico={expected_lp:.3} dB"
+    );
+}
+
+#[test]
+fn filter_kind_change_during_active_crossfade_is_deterministic_and_bounded() {
+    let sine = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.35,
+        },
+        SR,
+        2,
+        256,
+    );
+
+    let mut p = DspParams {
+        bypass: false,
+        input_gain_db: 0.0,
+        output_gain_db: 0.0,
+        smoothing_ms: 10.0, // 480 frames @ 48 kHz
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 6.0,
+                q: 1.0,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: disabled_limiter(),
+    };
+
+    let mut engine = DspEngine::new(SR, 2, p).unwrap();
+    let mut out = vec![0.0_f32; sine.len()];
+
+    // 1. Iniciar crossfade Peak -> LowPass.
+    p.eq_bands[0].kind = FilterKind::LowPass;
+    engine.set_params(p);
+    assert!(engine.band(0).unwrap().is_crossfading());
+
+    // Avanzar 100 frames (todavia dentro de los 480 frames).
+    engine
+        .process_interleaved(&sine[..200], &mut out[..200])
+        .unwrap();
+    assert!(engine.band(0).unwrap().is_crossfading());
+
+    // 2. Dos cambios rapidos en medio del crossfade: HighPass y luego HighShelf.
+    // Politica: slot unico acotado (`latest wins`), conserva solo HighShelf.
+    p.eq_bands[0].kind = FilterKind::HighPass;
+    engine.set_params(p);
+    assert_eq!(
+        engine.band(0).unwrap().pending_kind(),
+        Some(FilterKind::HighPass)
+    );
+
+    p.eq_bands[0].kind = FilterKind::HighShelf;
+    engine.set_params(p);
+    assert_eq!(
+        engine.band(0).unwrap().pending_kind(),
+        Some(FilterKind::HighShelf)
+    );
+
+    // 3. Procesar suficientes bloques para completar Peak->LowPass y LowPass->HighShelf.
+    for _ in 0..8 {
+        engine.process_interleaved(&sine, &mut out).unwrap();
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+    assert_eq!(engine.band(0).unwrap().active_kind(), FilterKind::HighShelf);
+    assert!(!engine.band(0).unwrap().is_crossfading());
+    assert_eq!(engine.band(0).unwrap().pending_kind(), None);
+
+    // 4. Transiciones repetidas (50 cambios) sin NaN/Inf ni estado colgado.
+    let kinds = [
+        FilterKind::Peak,
+        FilterKind::LowShelf,
+        FilterKind::HighShelf,
+        FilterKind::LowPass,
+        FilterKind::HighPass,
+    ];
+    for i in 0..50 {
+        p.eq_bands[0].kind = kinds[i % kinds.len()];
+        engine.set_params(p);
+        engine
+            .process_interleaved(&sine[..128], &mut out[..128])
+            .unwrap();
+        assert!(out[..128].iter().all(|s| s.is_finite()));
+    }
+    // Drenar ultimos crossfades pendientes.
+    let expected_last = kinds[49 % kinds.len()];
+    for _ in 0..8 {
+        engine.process_interleaved(&sine, &mut out).unwrap();
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+    assert_eq!(engine.band(0).unwrap().active_kind(), expected_last);
+    assert!(!engine.band(0).unwrap().is_crossfading());
+    assert_eq!(engine.band(0).unwrap().pending_kind(), None);
+}
+
+#[test]
+fn rt_bypass_crossfade_is_smooth_time_aligned_and_keeps_fixed_latency() {
+    let impulse_at = 100_usize;
+    let total_frames = 512_usize;
+    let impulse = generate_signal(
+        TestSignal::Impulse {
+            at_frame: impulse_at,
+            amplitude: 0.5,
+        },
+        SR,
+        2,
+        total_frames,
+    );
+
+    let peak_frame = |buf: &[f32]| -> usize {
+        let mut best_f = 0_usize;
+        let mut best_v = 0.0_f32;
+        for (f, ch) in buf.chunks_exact(2).enumerate() {
+            let v = ch[0].abs();
+            if v > best_v {
+                best_v = v;
+                best_f = f;
+            }
+        }
+        best_f
+    };
+
+    // 1. Alineacion temporal exacta entre wet, dry (bypass) y limiter deshabilitado.
+    let base_params = DspParams {
+        bypass: false,
+        input_gain_db: 0.0,
+        output_gain_db: 0.0,
+        smoothing_ms: 10.0,
+        eq_bands: [
+            flat_band(FilterKind::LowShelf, 100.0, 0.707),
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: LimiterParams {
+            enabled: true,
+            ceiling_db: -0.5,
+            attack_ms: 0.0,
+            release_ms: 60.0,
+            lookahead_ms: 1.5, // 72 frames @ 48 kHz
+        },
+    };
+    let mut eng_wet = DspEngine::new_realtime(SR, 2, base_params).unwrap();
+    let expected_la = eng_wet.fixed_lookahead_frames();
+    assert_eq!(expected_la, 72);
+    let mut out_wet = vec![0.0_f32; impulse.len()];
+    let rep_wet = eng_wet
+        .process_interleaved_rt(&impulse, &mut out_wet)
+        .unwrap();
+    assert_eq!(rep_wet.lookahead_frames, expected_la);
+    assert_eq!(peak_frame(&out_wet), impulse_at + expected_la);
+
+    let dry_params = DspParams {
+        bypass: true,
+        ..base_params
+    };
+    let mut eng_dry = DspEngine::new_realtime(SR, 2, dry_params).unwrap();
+    let mut out_dry = vec![0.0_f32; impulse.len()];
+    let rep_dry = eng_dry
+        .process_interleaved_rt(&impulse, &mut out_dry)
+        .unwrap();
+    assert_eq!(rep_dry.lookahead_frames, expected_la);
+    assert!(rep_dry.bypassed);
+    assert_eq!(peak_frame(&out_dry), impulse_at + expected_la);
+
+    let lim_off_params = DspParams {
+        limiter: LimiterParams {
+            enabled: false,
+            ..base_params.limiter
+        },
+        ..base_params
+    };
+    let mut eng_lim_off = DspEngine::new_realtime(SR, 2, lim_off_params).unwrap();
+    let mut out_lim_off = vec![0.0_f32; impulse.len()];
+    let rep_lim_off = eng_lim_off
+        .process_interleaved_rt(&impulse, &mut out_lim_off)
+        .unwrap();
+    assert_eq!(rep_lim_off.lookahead_frames, expected_la);
+    assert_eq!(peak_frame(&out_lim_off), impulse_at + expected_la);
+
+    // 2. Cambio de lookahead_ms en caliente se ignora y marca bandera para rebuild.
+    let mut change_la = base_params;
+    change_la.limiter.lookahead_ms = 5.0;
+    assert!(eng_wet.set_params_rt(change_la));
+    assert!(eng_wet.lookahead_change_pending());
+    assert_eq!(eng_wet.fixed_lookahead_frames(), expected_la);
+
+    // 3. Activacion/desactivacion de bypass en vivo sobre senoide continua sin saltos de fase
+    // (un unico buffer continuo para no inyectar discontinuidades artificiales en las fronteras),
+    // incluyendo interaccion con un crossfade activo de FilterKind.
+    let block_frames = 2048_usize;
+    let block_len = block_frames * 2;
+    let short_frames = 128_usize;
+    let short_len = short_frames * 2;
+    let total_cont_frames = block_frames * 4 + short_frames * 2;
+    let sine_cont = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.2,
+        },
+        SR,
+        2,
+        total_cont_frames,
+    );
+    let mut cursor = 0_usize;
+    let mut next_slice = |len: usize| -> &[f32] {
+        let s = &sine_cont[cursor..cursor + len];
+        cursor += len;
+        s
+    };
+
+    let mut active = DspParams {
+        bypass: false,
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 9.0,
+                q: 1.5,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        ..base_params
+    };
+    let mut rt = DspEngine::new_realtime(SR, 2, active).unwrap();
+    let mut buf = vec![0.0_f32; block_len];
+
+    // Estabilizar wet.
+    let in_r0 = next_slice(block_len);
+    let r0 = rt.process_interleaved_rt(in_r0, &mut buf).unwrap();
+    assert_eq!(r0.lookahead_frames, expected_la);
+    assert!(!r0.bypassed);
+    let prev_tail = buf[buf.len() - 2];
+
+    // Disparar crossfade de FilterKind + bypass=true a mitad de bloque corto (128 frames < 240 frames de rampa).
+    active.eq_bands[0].kind = FilterKind::LowPass;
+    active.bypass = true;
+    assert!(!rt.set_params_rt(active));
+
+    let in_mid = next_slice(short_len);
+    let mut short_out = vec![0.0_f32; short_len];
+    let r_mid = rt.process_interleaved_rt(in_mid, &mut short_out).unwrap();
+    assert_eq!(r_mid.lookahead_frames, expected_la);
+    assert!(
+        !r_mid.bypassed,
+        "rampa de 5 ms aun no debe completarse en 128 frames"
+    );
+    // Cota matematica derivada para senoide 1 kHz @ 48 kHz:
+    // - A_dry = 0.2 -> |dx/dn| <= 2*pi*1000/48000 * 0.2 ≈ 0.0262
+    // - A_wet (+9 dB Peak ≈ 2.818x) ≈ 0.5637 -> |dy/dn| <= 0.0738
+    // - Pendiente maxima de rampa coseno alzado de 240 frames: (pi/2)/240 * |A_wet-A_dry| ≈ 0.0024
+    // Suma teorica maxima ≈ 0.0762 -> cota 0.085 (muy inferior a un salto instantaneo de ~0.364).
+    const MAX_SIN_TRANSITION_STEP: f32 = 0.085;
+    let boundary_step = (short_out[0] - prev_tail).abs();
+    assert!(
+        boundary_step.is_finite() && boundary_step < MAX_SIN_TRANSITION_STEP,
+        "salto en frontera al activar bypass={boundary_step} excede cota {MAX_SIN_TRANSITION_STEP}"
+    );
+    let max_d_act = max_sample_delta(&short_out, 2, 0, short_frames);
+    assert!(
+        max_d_act < MAX_SIN_TRANSITION_STEP,
+        "delta al activar bypass={max_d_act} excede cota {MAX_SIN_TRANSITION_STEP}"
+    );
+
+    // Completar rampa a bypass=true y comprobar igualdad bit-exact con la entrada retrasada
+    // exactamente `expected_la` (72) frames (sin NaN/Inf en `sine_cont`).
+    let dry_start = block_len + short_len;
+    let in_dry = next_slice(block_len);
+    let r_dry = rt.process_interleaved_rt(in_dry, &mut buf).unwrap();
+    assert_eq!(r_dry.lookahead_frames, expected_la);
+    assert!(r_dry.bypassed);
+    assert_eq!(r_dry.max_gain_reduction_db, 0.0);
+    assert!(buf.iter().all(|s| s.is_finite()));
+    for f in (expected_la + 240)..block_frames {
+        for ch in 0..2 {
+            let expected = sine_cont[dry_start + (f - expected_la) * 2 + ch];
+            let actual = buf[f * 2 + ch];
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "dry_aligned frame {f} ch {ch} difiere de la entrada retrasada {expected_la} frames"
+            );
+        }
+    }
+
+    // Desactivar bypass=false y confirmar transicion suave sin NaN ni cambio de latencia.
+    let dry_tail = buf[buf.len() - 2];
+    active.bypass = false;
+    assert!(!rt.set_params_rt(active));
+    let in_back_mid = next_slice(short_len);
+    let r_back_mid = rt
+        .process_interleaved_rt(in_back_mid, &mut short_out)
+        .unwrap();
+    assert_eq!(r_back_mid.lookahead_frames, expected_la);
+    assert!(!r_back_mid.bypassed);
+    let back_boundary_step = (short_out[0] - dry_tail).abs();
+    assert!(
+        back_boundary_step.is_finite() && back_boundary_step < MAX_SIN_TRANSITION_STEP,
+        "salto en frontera al desactivar bypass={back_boundary_step} excede cota {MAX_SIN_TRANSITION_STEP}"
+    );
+    let max_d_back = max_sample_delta(&short_out, 2, 0, short_frames);
+    assert!(
+        max_d_back < MAX_SIN_TRANSITION_STEP,
+        "transicion de vuelta desde bypass demasiado brusca: max_delta={max_d_back}"
+    );
+    let in_wet_again = next_slice(block_len);
+    let r_wet_again = rt.process_interleaved_rt(in_wet_again, &mut buf).unwrap();
+    assert_eq!(r_wet_again.lookahead_frames, expected_la);
+    assert!(!r_wet_again.bypassed);
+    assert!(buf.iter().all(|s| s.is_finite()));
+    assert!(!rt.band(0).unwrap().is_crossfading());
+    assert_eq!(rt.band(0).unwrap().active_kind(), FilterKind::LowPass);
+}
+
+#[test]
+fn rt_enforces_minimum_smoothing_and_preserves_active_crossfade() {
+    let sine = generate_signal(
+        TestSignal::Sine {
+            freq_hz: 1000.0,
+            amplitude: 0.3,
+        },
+        SR,
+        2,
+        2048,
+    );
+
+    // 1. new_realtime() con smoothing_ms = 0.0 debe seguir forzando el minimo de 5.0 ms (240 frames).
+    let mut p = DspParams {
+        bypass: false,
+        input_gain_db: 0.0,
+        output_gain_db: 0.0,
+        smoothing_ms: 0.0,
+        eq_bands: [
+            EqBandParams {
+                enabled: true,
+                kind: FilterKind::Peak,
+                freq_hz: 1000.0,
+                gain_db: 9.0,
+                q: 1.5,
+            },
+            flat_band(FilterKind::Peak, 1000.0, 1.0),
+            flat_band(FilterKind::HighShelf, 6000.0, 0.707),
+        ],
+        limiter: disabled_limiter(),
+    };
+    let mut rt = DspEngine::new_realtime(SR, 2, p).unwrap();
+    let mut out = vec![0.0_f32; sine.len()];
+    rt.process_interleaved_rt(&sine, &mut out).unwrap();
+
+    p.eq_bands[0].kind = FilterKind::LowPass;
+    p.eq_bands[0].freq_hz = 600.0;
+    p.eq_bands[0].gain_db = 0.0;
+    rt.set_params_rt(p);
+
+    // Tras 64 frames (< 240 frames de 5.0 ms), el crossfade debe seguir activo.
+    let step_len = 64 * 2;
+    let mut step_out = vec![0.0_f32; step_len];
+    rt.process_interleaved_rt(&sine[..step_len], &mut step_out)
+        .unwrap();
+    assert!(
+        rt.band(0).unwrap().is_crossfading(),
+        "new_realtime() con smoothing_ms=0.0 debe aplicar crossfade >= 5.0 ms"
+    );
+    let prev_sample = step_out[step_len - 2];
+
+    // 2. Enviar smoothing_ms = 0.0 en set_params_rt() durante el crossfade activo
+    // no debe resetear la rampa ni provocar salto instantaneo de coeficientes.
+    p.smoothing_ms = 0.0;
+    p.eq_bands[0].kind = FilterKind::HighPass;
+    p.eq_bands[0].freq_hz = 3000.0;
+    rt.set_params_rt(p);
+
+    rt.process_interleaved_rt(&sine[step_len..step_len * 2], &mut step_out)
+        .unwrap();
+    assert!(rt.band(0).unwrap().is_crossfading());
+    let mid_boundary = (step_out[0] - prev_sample).abs();
+    assert!(
+        mid_boundary < 0.12,
+        "salto brusco al enviar smoothing_ms=0.0 mid-crossfade: {mid_boundary}"
+    );
+    assert!(step_out.iter().all(|s| s.is_finite()));
+
+    // Completar ambas transiciones.
+    for _ in 0..4 {
+        rt.process_interleaved_rt(&sine, &mut out).unwrap();
+        assert!(out.iter().all(|s| s.is_finite()));
+    }
+    assert!(!rt.band(0).unwrap().is_crossfading());
+    assert_eq!(rt.band(0).unwrap().active_kind(), FilterKind::HighPass);
+}

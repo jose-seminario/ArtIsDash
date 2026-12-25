@@ -189,7 +189,10 @@ impl ChannelState {
 }
 
 /// Banda biquad multicanal con suavizado de parametros (frecuencia, ganancia, Q y mix on/off)
-/// para evitar clics y discontinuidades ante cambios bruscos.
+/// y doble estado preasignado para realizar crossfades sin clics al cambiar `FilterKind`.
+///
+/// Todas las asignaciones de heap (`states`, `alt_states`) ocurren exclusivamente en `new()`.
+/// `set_target()`, `tick_smoothing()`, `process_sample()` y `reset()` nunca asignan memoria.
 pub struct BiquadBand {
     sample_rate: f64,
     kind: FilterKind,
@@ -204,6 +207,16 @@ pub struct BiquadBand {
     smooth_coeff: f64,
     coeffs: BiquadCoeffs,
     states: Vec<ChannelState>,
+    // Segundo slot preasignado para crossfade determinista al cambiar `FilterKind`.
+    alt_kind: FilterKind,
+    alt_coeffs: BiquadCoeffs,
+    alt_states: Vec<ChannelState>,
+    xfade_len: usize,
+    xfade_pos: usize,
+    xfade_gain: f64,
+    xfading: bool,
+    // Slot unico acotado: si llegan varios cambios durante un crossfade, conserva solo el ultimo.
+    pending_kind: Option<FilterKind>,
 }
 
 impl BiquadBand {
@@ -225,25 +238,72 @@ impl BiquadBand {
             smooth_coeff: one_pole_coeff(smoothing_ms, sample_rate),
             coeffs,
             states: vec![ChannelState::default(); channels],
+            alt_kind: p.kind,
+            alt_coeffs: coeffs,
+            alt_states: vec![ChannelState::default(); channels],
+            xfade_len: xfade_frames_from_ms(smoothing_ms, sample_rate),
+            xfade_pos: 0,
+            xfade_gain: 0.0,
+            xfading: false,
+            pending_kind: None,
         }
     }
 
     pub fn set_smoothing_ms(&mut self, smoothing_ms: f64) {
         self.smooth_coeff = one_pole_coeff(smoothing_ms, self.sample_rate);
+        if !self.xfading {
+            self.xfade_len = xfade_frames_from_ms(smoothing_ms, self.sample_rate);
+        }
     }
 
+    pub fn active_kind(&self) -> FilterKind {
+        self.kind
+    }
+
+    pub fn is_crossfading(&self) -> bool {
+        self.xfading
+    }
+
+    pub fn pending_kind(&self) -> Option<FilterKind> {
+        self.pending_kind
+    }
+
+    /// Actualiza los parametros objetivo.
+    ///
+    /// Politica determinista ante cambios de `FilterKind`:
+    /// - Si `xfade_len > 0` y no hay crossfade activo: conserva `self.states` intacto,
+    ///   inicializa `alt_states` en cero con el nuevo filtro y mezcla con coseno alzado.
+    /// - Si ya hay un crossfade en curso:
+    ///   - Si el nuevo `kind` coincide con `alt_kind`, cancela cualquier `pending_kind`
+    ///     y deja terminar el crossfade actual.
+    ///   - Si difiere de `alt_kind` (incluido volver a `kind` saliente), guarda solo el
+    ///     ultimo `kind` en `pending_kind` (O(1), sin acumulacion) y se inicia al completar
+    ///     la rampa actual.
+    /// - Si `xfade_len == 0` (`smoothing_ms == 0.0`): cambio inmediato sin rampa.
     pub fn set_target(&mut self, params: EqBandParams) {
         let p = params.sanitized(self.sample_rate);
-        let kind_changed = p.kind != self.kind;
-        self.kind = p.kind;
         self.target_freq = f64::from(p.freq_hz);
         self.target_gain_db = f64::from(p.gain_db);
         self.target_q = f64::from(p.q);
         self.target_mix = if p.enabled { 1.0 } else { 0.0 };
 
-        if kind_changed {
-            self.recompute_coeffs();
-            self.reset();
+        if self.xfading {
+            if p.kind == self.alt_kind {
+                self.pending_kind = None;
+            } else {
+                self.pending_kind = Some(p.kind);
+            }
+            return;
+        }
+
+        if p.kind != self.kind {
+            if self.xfade_len == 0 {
+                self.kind = p.kind;
+                self.recompute_coeffs();
+                self.reset_active_states();
+            } else {
+                self.begin_kind_crossfade(p.kind);
+            }
         }
     }
 
@@ -260,19 +320,54 @@ impl BiquadBand {
         self.target_q = self.current_q;
         self.target_mix = self.current_mix;
         self.recompute_coeffs();
+        self.alt_kind = self.kind;
+        self.alt_coeffs = self.coeffs;
+        self.xfading = false;
+        self.xfade_pos = 0;
+        self.xfade_gain = 0.0;
+        self.pending_kind = None;
     }
 
     pub fn reset(&mut self) {
+        self.reset_active_states();
+        for state in &mut self.alt_states {
+            *state = ChannelState::default();
+        }
+        self.xfading = false;
+        self.xfade_pos = 0;
+        self.xfade_gain = 0.0;
+        self.pending_kind = None;
+    }
+
+    fn reset_active_states(&mut self) {
         for state in &mut self.states {
             *state = ChannelState::default();
         }
+    }
+
+    fn begin_kind_crossfade(&mut self, next_kind: FilterKind) {
+        self.alt_kind = next_kind;
+        let p = EqBandParams {
+            enabled: true,
+            kind: self.alt_kind,
+            freq_hz: self.current_freq as f32,
+            gain_db: self.current_gain_db as f32,
+            q: self.current_q as f32,
+        };
+        self.alt_coeffs = BiquadCoeffs::from_params(p, self.sample_rate);
+        for state in &mut self.alt_states {
+            *state = ChannelState::default();
+        }
+        self.xfade_pos = 0;
+        self.xfade_gain = 0.0;
+        self.xfading = true;
     }
 
     pub fn coeffs(&self) -> &BiquadCoeffs {
         &self.coeffs
     }
 
-    /// Avanza el suavizado un frame (una vez por frame antes de procesar los canales).
+    /// Avanza el suavizado y el crossfade un frame (una vez por frame antes de procesar canales).
     #[inline]
     pub fn tick_smoothing(&mut self) {
         let df = self.target_freq - self.current_freq;
@@ -283,43 +378,69 @@ impl BiquadBand {
         let filter_moving = df.abs() > 1e-4 || dg.abs() > 1e-4 || dq.abs() > 1e-5;
         let mix_moving = dm.abs() > 1e-5;
 
-        if !filter_moving && !mix_moving {
-            return;
-        }
-
-        if self.smooth_coeff <= 0.0 {
-            self.current_freq = self.target_freq;
-            self.current_gain_db = self.target_gain_db;
-            self.current_q = self.target_q;
-            self.current_mix = self.target_mix;
-            if filter_moving {
-                self.recompute_coeffs();
-            }
-            return;
-        }
-
-        if filter_moving {
-            let alpha = 1.0 - self.smooth_coeff;
-            self.current_freq += df * alpha;
-            self.current_gain_db += dg * alpha;
-            self.current_q += dq * alpha;
-            if (self.target_freq - self.current_freq).abs() <= 1e-4 {
+        if filter_moving || mix_moving {
+            if self.smooth_coeff <= 0.0 {
                 self.current_freq = self.target_freq;
-            }
-            if (self.target_gain_db - self.current_gain_db).abs() <= 1e-4 {
                 self.current_gain_db = self.target_gain_db;
-            }
-            if (self.target_q - self.current_q).abs() <= 1e-5 {
                 self.current_q = self.target_q;
+                self.current_mix = self.target_mix;
+                if filter_moving {
+                    if self.xfading {
+                        self.recompute_alt_coeffs();
+                    } else {
+                        self.recompute_coeffs();
+                    }
+                }
+            } else {
+                if filter_moving {
+                    let alpha = 1.0 - self.smooth_coeff;
+                    self.current_freq += df * alpha;
+                    self.current_gain_db += dg * alpha;
+                    self.current_q += dq * alpha;
+                    if (self.target_freq - self.current_freq).abs() <= 1e-4 {
+                        self.current_freq = self.target_freq;
+                    }
+                    if (self.target_gain_db - self.current_gain_db).abs() <= 1e-4 {
+                        self.current_gain_db = self.target_gain_db;
+                    }
+                    if (self.target_q - self.current_q).abs() <= 1e-5 {
+                        self.current_q = self.target_q;
+                    }
+                    if self.xfading {
+                        self.recompute_alt_coeffs();
+                    } else {
+                        self.recompute_coeffs();
+                    }
+                }
+
+                if mix_moving {
+                    let alpha = 1.0 - self.smooth_coeff;
+                    self.current_mix += dm * alpha;
+                    if (self.target_mix - self.current_mix).abs() <= 1e-5 {
+                        self.current_mix = self.target_mix;
+                    }
+                }
             }
-            self.recompute_coeffs();
         }
 
-        if mix_moving {
-            let alpha = 1.0 - self.smooth_coeff;
-            self.current_mix += dm * alpha;
-            if (self.target_mix - self.current_mix).abs() <= 1e-5 {
-                self.current_mix = self.target_mix;
+        if self.xfading {
+            self.xfade_pos += 1;
+            if self.xfade_pos >= self.xfade_len {
+                // Transicion completada: el slot entrante pasa a ser el unico filtro activo.
+                std::mem::swap(&mut self.kind, &mut self.alt_kind);
+                std::mem::swap(&mut self.coeffs, &mut self.alt_coeffs);
+                std::mem::swap(&mut self.states, &mut self.alt_states);
+                self.xfading = false;
+                self.xfade_pos = 0;
+                self.xfade_gain = 0.0;
+                if let Some(next_kind) = self.pending_kind.take() {
+                    if next_kind != self.kind {
+                        self.begin_kind_crossfade(next_kind);
+                    }
+                }
+            } else {
+                let t = (self.xfade_pos as f64) / (self.xfade_len as f64);
+                self.xfade_gain = 0.5 * (1.0 - (PI * t).cos());
             }
         }
     }
@@ -330,7 +451,13 @@ impl BiquadBand {
         if self.current_mix <= 0.0 && self.target_mix <= 0.0 {
             return x;
         }
-        let wet = self.states[channel].process(x, &self.coeffs);
+        let wet = if self.xfading {
+            let y_old = self.states[channel].process(x, &self.coeffs);
+            let y_new = self.alt_states[channel].process(x, &self.alt_coeffs);
+            y_old + (y_new - y_old) * self.xfade_gain
+        } else {
+            self.states[channel].process(x, &self.coeffs)
+        };
         if self.current_mix >= 1.0 {
             wet
         } else {
@@ -348,6 +475,25 @@ impl BiquadBand {
         };
         self.coeffs = BiquadCoeffs::from_params(p, self.sample_rate);
     }
+
+    fn recompute_alt_coeffs(&mut self) {
+        let p = EqBandParams {
+            enabled: true,
+            kind: self.alt_kind,
+            freq_hz: self.current_freq as f32,
+            gain_db: self.current_gain_db as f32,
+            q: self.current_q as f32,
+        };
+        self.alt_coeffs = BiquadCoeffs::from_params(p, self.sample_rate);
+    }
+}
+
+#[inline]
+fn xfade_frames_from_ms(smoothing_ms: f64, sample_rate: f64) -> usize {
+    if smoothing_ms <= 0.0 || sample_rate <= 0.0 {
+        return 0;
+    }
+    ((smoothing_ms * 0.001 * sample_rate).round() as usize).max(16)
 }
 
 /// Calcula el coeficiente de polo `exp(-1 / (tau * fs))` usando tiempo de establecimiento

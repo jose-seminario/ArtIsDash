@@ -103,6 +103,8 @@ pub struct DspParams {
     /// Cuando es `true`, la salida es una copia bit-exact de la entrada.
     pub bypass: bool,
     pub input_gain_db: f32,
+    /// Ganancia de salida en dB. Se aplica antes de `PeakLimiter` y alimenta al
+    /// limitador cuando este esta habilitado.
     pub output_gain_db: f32,
     /// Tiempo de suavizado de parametros en milisegundos para evitar clics.
     pub smoothing_ms: f32,
