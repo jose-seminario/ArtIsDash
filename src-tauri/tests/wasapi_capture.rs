@@ -476,3 +476,485 @@ fn capture_engine_start_keeps_compatibility_and_atomic_accessors() {
         CaptureState::Stopped | CaptureState::Disconnected | CaptureState::Faulted
     ));
 }
+
+#[test]
+fn boundaries_publish_before_frames_with_exact_index_epoch_and_partial_push() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    // Capacidad de audio intencionalmente pequena (6 frames) para probar push parcial.
+    let (producer, mut consumer, metrics) = audio_ring_buffer(6, 2).unwrap();
+    let (b_prod, mut b_cons) = segment_boundary_channel(8).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        2,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    // 1. Paquete normal de 4 frames (multi-bloque: 2 + 2) -> frames_pushed_total = 4.
+    let mut raw4 = Vec::new();
+    for f in 1..=4_u32 {
+        raw4.extend_from_slice(&(f as f32).to_le_bytes());
+        raw4.extend_from_slice(&(-(f as f32)).to_le_bytes());
+    }
+    assert_eq!(processor.process_packet(&raw4, 4, false, false).unwrap(), 4);
+    assert_eq!(processor.frames_pushed_total(), 4);
+    assert!(b_cons.is_empty());
+
+    // 2. Paquete discontinuo de 4 frames cuando solo caben 2 (push parcial):
+    // la frontera debe publicarse en index=4 (ANTES del push parcial), epoch=1,
+    // y frames_pushed_total debe subir solo a 6 (nunca a 8).
+    let pushed_disc = processor.process_packet(&raw4, 4, false, true).unwrap();
+    assert_eq!(pushed_disc, 2);
+    assert_eq!(processor.frames_pushed_total(), 6);
+    assert_eq!(processor.input_epoch(), 1);
+    assert_eq!(
+        b_cons.pop(),
+        Some(SegmentBoundary::new(4, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    assert!(metrics.overruns() >= 1);
+
+    // 3. Discontinuidad con 0 frames: frontera publicada en index=6 (sin contar frames rechazados).
+    assert_eq!(processor.process_packet(&[], 0, false, true).unwrap(), 0);
+    assert_eq!(processor.frames_pushed_total(), 6);
+    assert_eq!(processor.input_epoch(), 2);
+    assert_eq!(
+        b_cons.pop(),
+        Some(SegmentBoundary::new(6, 2, BoundaryFlags::DISCONTINUITY))
+    );
+
+    // 4. Drenar audio y verificar que no hubo duplicados ni frames rechazados en SPSC_in.
+    let mut out = vec![0.0_f32; 12];
+    assert_eq!(consumer.pop_frames_exact(&mut out), Ok(6));
+    assert_eq!(
+        out,
+        vec![1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0, 1.0, -1.0, 2.0, -2.0]
+    );
+
+    // 5. Paquete normal posterior: index avanza exactamente de 6 a 8.
+    let raw2 = &raw4[..16];
+    assert_eq!(processor.process_packet(raw2, 2, false, false).unwrap(), 2);
+    assert_eq!(processor.frames_pushed_total(), 8);
+    assert_eq!(telemetry.discontinuities(), 2);
+    assert_eq!(telemetry.boundaries_published(), 2);
+    assert_eq!(telemetry.marker_overruns(), 0);
+    let snap = telemetry.snapshot(Some(&metrics));
+    assert_eq!(snap.discontinuities, 2);
+    assert_eq!(snap.boundaries_published, 2);
+    assert_eq!(snap.marker_overruns, 0);
+}
+
+#[test]
+fn truncated_discontinuous_packet_does_not_publish_boundary_or_advance_epoch() {
+    use artisdash_app_lib::realtime::segment_boundary_channel;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, consumer, _metrics) = audio_ring_buffer(16, 2).unwrap();
+    let (b_prod, b_cons) = segment_boundary_channel(4).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        8,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    assert!(processor
+        .process_packet(&[0_u8; 4], 4, false, true)
+        .is_err());
+    assert!(b_cons.is_empty());
+    assert_eq!(consumer.available_frames(), 0);
+    assert_eq!(processor.input_epoch(), 0);
+    assert_eq!(processor.frames_pushed_total(), 0);
+    assert_eq!(telemetry.discontinuities(), 0);
+    assert_eq!(telemetry.boundaries_published(), 0);
+    assert_eq!(telemetry.marker_overruns(), 0);
+    assert_eq!(telemetry.errors(), 1);
+    assert!(!processor.is_marker_overrun_latched());
+}
+
+#[test]
+fn marker_overrun_latches_irreversibly_and_blocks_subsequent_frames() {
+    use artisdash_app_lib::realtime::segment_boundary_channel;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, consumer, metrics) = audio_ring_buffer(64, 2).unwrap();
+    let (b_prod, mut b_cons) = segment_boundary_channel(1).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        8,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    let raw2 = [0_u8; 16];
+    // Primera discontinuidad llena el unico slot de SPSC_in_markers.
+    assert_eq!(processor.process_packet(&raw2, 2, false, true).unwrap(), 2);
+    assert_eq!(telemetry.discontinuities(), 1);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(telemetry.marker_overruns(), 0);
+
+    // Segunda discontinuidad: falla push de frontera -> contabiliza discontinuidad fisica,
+    // incrementa marker_overruns, activa latch irreversible y NO empuja frames.
+    assert!(processor.process_packet(&raw2, 2, false, true).is_err());
+    assert!(processor.is_marker_overrun_latched());
+    assert_eq!(telemetry.discontinuities(), 2);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(telemetry.marker_overruns(), 1);
+    assert_eq!(consumer.available_frames(), 2);
+    assert_eq!(metrics.frames_written(), 2);
+
+    // Incluso tras liberar SPSC_in_markers, el latch sigue bloqueando paquetes nuevos.
+    assert!(b_cons.pop().is_some());
+    assert!(b_cons.is_empty());
+    assert!(processor.process_packet(&raw2, 2, false, false).is_err());
+    assert!(processor.process_packet(&[], 2, true, false).is_err());
+    assert!(processor.process_packet(&[], 0, false, true).is_err());
+    assert_eq!(consumer.available_frames(), 2);
+    assert_eq!(processor.frames_pushed_total(), 2);
+    assert_eq!(telemetry.discontinuities(), 2);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(telemetry.marker_overruns(), 1);
+}
+
+#[test]
+fn cross_queue_capture_processor_publishes_marker_before_audio_with_rendezvous() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+    use std::sync::mpsc;
+    use std::thread;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, consumer, _metrics) = audio_ring_buffer(128, 2).unwrap();
+    let (b_prod, b_cons) = segment_boundary_channel(4).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let tel_cons = Arc::clone(&telemetry);
+    let mut processor =
+        CapturePacketProcessor::new_with_boundaries(layout, 16, producer, b_prod, telemetry)
+            .unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
+    let (go_tx, go_rx) = mpsc::sync_channel::<()>(0);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+
+    let handle = thread::spawn(move || {
+        let old_raw = [0_u8; 8 * 8];
+        assert_eq!(
+            processor.process_packet(&old_raw, 8, false, false).unwrap(),
+            8
+        );
+        ready_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+
+        let new_raw = [0_u8; 16 * 8];
+        assert_eq!(
+            processor.process_packet(&new_raw, 16, false, true).unwrap(),
+            16
+        );
+        done_tx.send(()).unwrap();
+    });
+
+    ready_rx.recv().unwrap();
+    assert_eq!(consumer.available_frames(), 8);
+    assert!(b_cons.is_empty());
+    go_tx.send(()).unwrap();
+    done_rx.recv().unwrap();
+
+    // C1 observa los 24 frames (8 antiguos + 16 nuevos); C2 observa frontera en index=8 y epoch=1.
+    assert_eq!(consumer.available_frames(), 24);
+    assert_eq!(
+        b_cons.peek(),
+        Some(SegmentBoundary::new(8, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    assert_eq!(tel_cons.discontinuities(), 1);
+    assert_eq!(tel_cons.boundaries_published(), 1);
+    assert_eq!(tel_cons.marker_overruns(), 0);
+    handle.join().unwrap();
+}
+
+#[test]
+fn partial_push_sets_pending_boundary_breaks_and_publishes_before_next_audio() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, metrics) = audio_ring_buffer(6, 2).unwrap();
+    let (b_prod, mut b_cons) = segment_boundary_channel(4).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        4,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    // Paquete multi-bloque de 10 frames (chunks: 4, 4, 2) sobre anillo de 6:
+    // chunk 1 acepta 4, chunk 2 acepta 2 (parcial) -> activa pending y corta antes de chunk 3.
+    let mut raw10 = Vec::new();
+    for f in 1..=10_u32 {
+        raw10.extend_from_slice(&(f as f32).to_le_bytes());
+        raw10.extend_from_slice(&(-(f as f32)).to_le_bytes());
+    }
+    assert_eq!(
+        processor.process_packet(&raw10, 10, false, false).unwrap(),
+        6
+    );
+    assert!(processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 6);
+    assert!(b_cons.is_empty());
+    // Solo un overrun (chunk 2 parcial); chunk 3 nunca se intento tras el break.
+    assert_eq!(metrics.overruns(), 1);
+
+    // Paquete vacio normal mientras hay frontera pendiente NO debe crear frontera artificial.
+    assert_eq!(processor.process_packet(&[], 0, false, false).unwrap(), 0);
+    assert!(processor.has_pending_overrun_boundary());
+    assert!(b_cons.is_empty());
+
+    // Drenar los 6 frames aceptados.
+    let mut drain = vec![0.0_f32; 12];
+    assert_eq!(consumer.pop_frames_exact(&mut drain), Ok(6));
+    assert_eq!(
+        drain,
+        vec![1.0, -1.0, 2.0, -2.0, 3.0, -3.0, 4.0, -4.0, 5.0, -5.0, 6.0, -6.0]
+    );
+
+    // Paquete normal posterior (2 frames): publica frontera exacta en index=6 ANTES de los frames.
+    let mut raw2 = Vec::new();
+    for f in 90..=91_u32 {
+        raw2.extend_from_slice(&(f as f32).to_le_bytes());
+        raw2.extend_from_slice(&(-(f as f32)).to_le_bytes());
+    }
+    assert_eq!(processor.process_packet(&raw2, 2, false, false).unwrap(), 2);
+    assert!(!processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 8);
+    assert_eq!(processor.input_epoch(), 1);
+    assert_eq!(
+        b_cons.pop(),
+        Some(SegmentBoundary::new(6, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    assert!(b_cons.is_empty());
+    // No fue una discontinuidad fisica WASAPI, sino frontera por overrun parcial.
+    assert_eq!(telemetry.discontinuities(), 0);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(telemetry.marker_overruns(), 0);
+    assert_eq!(telemetry.index_overflows(), 0);
+    let snap = telemetry.snapshot(Some(&metrics));
+    assert_eq!(snap.index_overflows, 0);
+    assert_eq!(snap.boundaries_published, 1);
+
+    let mut next_out = vec![0.0_f32; 4];
+    assert_eq!(consumer.pop_frames_exact(&mut next_out), Ok(2));
+    assert_eq!(next_out, vec![90.0, -90.0, 91.0, -91.0]);
+}
+
+#[test]
+fn partial_push_followed_by_wasapi_discontinuity_emits_single_boundary() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, _metrics) = audio_ring_buffer(4, 2).unwrap();
+    let (b_prod, mut b_cons) = segment_boundary_channel(4).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        4,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    // 6 frames solicitados en anillo de 4 -> push parcial (4 aceptados) y pending = true.
+    let raw6 = [0_u8; 6 * 8];
+    assert_eq!(processor.process_packet(&raw6, 6, false, false).unwrap(), 4);
+    assert!(processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 4);
+
+    // Vaciar para que quepa el siguiente paquete que trae discontinuidad WASAPI.
+    let mut drain = vec![0.0_f32; 8];
+    assert_eq!(consumer.pop_frames_exact(&mut drain), Ok(4));
+
+    let raw2 = [0_u8; 2 * 8];
+    assert_eq!(processor.process_packet(&raw2, 2, false, true).unwrap(), 2);
+    assert!(!processor.has_pending_overrun_boundary());
+    // Debe existir UNA sola frontera (sin duplicacion) y una discontinuidad fisica.
+    assert_eq!(processor.input_epoch(), 1);
+    assert_eq!(telemetry.discontinuities(), 1);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(
+        b_cons.pop(),
+        Some(SegmentBoundary::new(4, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    assert!(b_cons.is_empty());
+}
+
+#[test]
+fn partial_push_with_full_boundary_queue_latches_marker_overrun_and_blocks_audio() {
+    use artisdash_app_lib::realtime::segment_boundary_channel;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, metrics) = audio_ring_buffer(4, 2).unwrap();
+    let (b_prod, mut b_cons) = segment_boundary_channel(1).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        4,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    // Llenar el unico slot de SPSC_in_markers.
+    let raw2 = [0_u8; 2 * 8];
+    assert_eq!(processor.process_packet(&raw2, 2, false, true).unwrap(), 2);
+    assert_eq!(telemetry.boundaries_published(), 1);
+
+    // Push parcial (4 solicitados, 2 caben) -> frames_pushed_total = 4, pending = true.
+    let raw4 = [0_u8; 4 * 8];
+    assert_eq!(processor.process_packet(&raw4, 4, false, false).unwrap(), 2);
+    assert!(processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 4);
+
+    // Drenar audio para que SPSC_in tenga espacio; SPSC_in_markers sigue lleno.
+    let mut drain = vec![0.0_f32; 8];
+    assert_eq!(consumer.pop_frames_exact(&mut drain), Ok(4));
+
+    // Siguiente paquete normal: intenta publicar frontera pendiente, falla por cola llena ->
+    // incrementa marker_overruns (NO index_overflows), activa latch y NO empuja audio.
+    assert!(processor.process_packet(&raw2, 2, false, false).is_err());
+    assert!(processor.is_marker_overrun_latched());
+    assert!(!processor.is_index_overflow_latched());
+    assert_eq!(telemetry.marker_overruns(), 1);
+    assert_eq!(telemetry.index_overflows(), 0);
+    assert_eq!(consumer.available_frames(), 0);
+    assert_eq!(metrics.frames_written(), 4);
+
+    // Incluso tras liberar SPSC_in_markers, el latch sigue bloqueando normal/silencioso/vacio.
+    assert!(b_cons.pop().is_some());
+    assert!(processor.process_packet(&raw2, 2, false, false).is_err());
+    assert!(processor.process_packet(&[], 2, true, false).is_err());
+    assert!(processor.process_packet(&[], 0, false, true).is_err());
+    assert_eq!(consumer.available_frames(), 0);
+    assert_eq!(processor.frames_pushed_total(), 4);
+}
+
+#[test]
+fn pending_overrun_boundary_is_visible_before_next_frames_with_rendezvous() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+    use std::sync::mpsc;
+    use std::thread;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, _metrics) = audio_ring_buffer(4, 2).unwrap();
+    let (b_prod, b_cons) = segment_boundary_channel(4).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor =
+        CapturePacketProcessor::new_with_boundaries(layout, 4, producer, b_prod, telemetry)
+            .unwrap();
+
+    let (full_tx, full_rx) = mpsc::sync_channel::<()>(0);
+    let (drained_tx, drained_rx) = mpsc::sync_channel::<()>(0);
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+
+    let handle = thread::spawn(move || {
+        // Push parcial: 6 solicitados en anillo de 4 -> 4 aceptados y frontera pendiente.
+        let old_raw = [0_u8; 6 * 8];
+        assert_eq!(
+            processor.process_packet(&old_raw, 6, false, false).unwrap(),
+            4
+        );
+        assert!(processor.has_pending_overrun_boundary());
+        full_tx.send(()).unwrap();
+        drained_rx.recv().unwrap();
+
+        // Siguiente paquete normal: P1 (frontera en 4) antes de P2 (2 frames nuevos).
+        let new_raw = [0_u8; 2 * 8];
+        assert_eq!(
+            processor.process_packet(&new_raw, 2, false, false).unwrap(),
+            2
+        );
+        done_tx.send(()).unwrap();
+    });
+
+    full_rx.recv().unwrap();
+    let mut old_out = vec![0.0_f32; 8];
+    assert_eq!(consumer.pop_frames_exact(&mut old_out), Ok(4));
+    assert!(b_cons.is_empty());
+    drained_tx.send(()).unwrap();
+    done_rx.recv().unwrap();
+
+    // C1 ve los 2 frames nuevos; C2 debe ver la frontera automatica en index=4, epoch=1.
+    assert_eq!(consumer.available_frames(), 2);
+    assert_eq!(
+        b_cons.peek(),
+        Some(SegmentBoundary::new(4, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn sustained_full_input_does_not_spam_boundaries_and_recovers_with_one_boundary() {
+    use artisdash_app_lib::realtime::{segment_boundary_channel, BoundaryFlags, SegmentBoundary};
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, metrics) = audio_ring_buffer(6, 2).unwrap();
+    // Cola de marcas pequena (2 slots): 5 paquetes seguidos con SPSC_in lleno la agotarian sin el fix.
+    let (b_prod, mut b_cons) = segment_boundary_channel(2).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    let mut processor = CapturePacketProcessor::new_with_boundaries(
+        layout,
+        4,
+        producer,
+        b_prod,
+        Arc::clone(&telemetry),
+    )
+    .unwrap();
+
+    // 1. Llenar SPSC_in con push parcial (8 solicitados, 6 aceptados) -> pending = true.
+    let raw8 = [0_u8; 8 * 8];
+    assert_eq!(processor.process_packet(&raw8, 8, false, false).unwrap(), 6);
+    assert!(processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 6);
+    assert_eq!(consumer.available_frames(), 6);
+
+    // 2. Enviar 5 paquetes normales mientras SPSC_in sigue lleno (free_frames == 0):
+    // NO debe publicar fronteras repetidas ni activar marker_overruns.
+    let raw2 = [0_u8; 2 * 8];
+    for _ in 0..5 {
+        assert_eq!(processor.process_packet(&raw2, 2, false, false).unwrap(), 0);
+        assert!(processor.has_pending_overrun_boundary());
+    }
+    assert_eq!(telemetry.boundaries_published(), 0);
+    assert_eq!(telemetry.marker_overruns(), 0);
+    assert_eq!(processor.input_epoch(), 0);
+    assert!(b_cons.is_empty());
+    assert!(!processor.is_marker_overrun_latched());
+    assert_eq!(telemetry.packets_received(), 6);
+    assert_eq!(metrics.overruns(), 1);
+
+    // 3. Liberar espacio y enviar paquete normal: publica EXACTAMENTE 1 frontera en index=6.
+    let mut drain = vec![0.0_f32; 12];
+    assert_eq!(consumer.pop_frames_exact(&mut drain), Ok(6));
+    assert_eq!(processor.process_packet(&raw2, 2, false, false).unwrap(), 2);
+    assert!(!processor.has_pending_overrun_boundary());
+    assert_eq!(processor.frames_pushed_total(), 8);
+    assert_eq!(processor.input_epoch(), 1);
+    assert_eq!(telemetry.boundaries_published(), 1);
+    assert_eq!(telemetry.marker_overruns(), 0);
+    assert_eq!(
+        b_cons.pop(),
+        Some(SegmentBoundary::new(6, 1, BoundaryFlags::DISCONTINUITY))
+    );
+    assert!(b_cons.is_empty());
+    assert_eq!(consumer.available_frames(), 2);
+}

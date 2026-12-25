@@ -6,6 +6,8 @@ use crate::realtime::capture::telemetry::{
 use crate::realtime::devices::NotificationSignal;
 #[cfg(windows)]
 use crate::realtime::devices::FLAG_STATE_CHANGED;
+#[cfg(windows)]
+use crate::realtime::segment::SegmentBoundaryProducer;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -158,6 +160,8 @@ impl CaptureEngine {
             supervisor_signal,
             #[cfg(windows)]
             None,
+            #[cfg(windows)]
+            None,
         )
     }
 
@@ -178,13 +182,40 @@ impl CaptureEngine {
         supervisor_signal: Option<Arc<NotificationSignal>>,
         data_ready: Option<Arc<win_sync::EventHandle>>,
     ) -> Result<Self, CaptureError> {
-        Self::start_impl(config, producer, supervisor_signal, data_ready)
+        Self::start_impl(config, producer, supervisor_signal, None, data_ready)
+    }
+
+    /// Constructor de produccion para 6D-2: exige obligatoriamente `boundary_producer`
+    /// (`SPSC_in_markers`) y `data_ready` (`EventHandle` auto-reset).
+    #[cfg(windows)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Paso 1 de Fase 2 prepara la API obligatoria para el worker de Paso 7"
+        )
+    )]
+    pub(crate) fn start_realtime(
+        config: CaptureConfig,
+        producer: AudioRingProducer,
+        boundary_producer: SegmentBoundaryProducer,
+        data_ready: Arc<win_sync::EventHandle>,
+        supervisor_signal: Option<Arc<NotificationSignal>>,
+    ) -> Result<Self, CaptureError> {
+        Self::start_impl(
+            config,
+            producer,
+            supervisor_signal,
+            Some(boundary_producer),
+            Some(data_ready),
+        )
     }
 
     fn start_impl(
         config: CaptureConfig,
         producer: AudioRingProducer,
         supervisor_signal: Option<Arc<NotificationSignal>>,
+        #[cfg(windows)] boundary_producer: Option<SegmentBoundaryProducer>,
         #[cfg(windows)] data_ready: Option<Arc<win_sync::EventHandle>>,
     ) -> Result<Self, CaptureError> {
         config.validate()?;
@@ -210,6 +241,7 @@ impl CaptureEngine {
                     run_capture_windows(
                         config,
                         producer,
+                        boundary_producer,
                         worker_stop,
                         ev,
                         data_ready,
@@ -296,6 +328,18 @@ impl CaptureEngine {
     #[inline]
     pub fn discontinuities_atomic(&self) -> u64 {
         self.telemetry.discontinuities()
+    }
+
+    /// Lectura atomica lock-free (`Acquire`) de fallos al publicar fronteras (`SPSC_in_markers`).
+    #[inline]
+    pub fn marker_overruns_atomic(&self) -> u64 {
+        self.telemetry.marker_overruns()
+    }
+
+    /// Lectura atomica lock-free (`Acquire`) de desbordamientos de indices de captura.
+    #[inline]
+    pub fn index_overflows_atomic(&self) -> u64 {
+        self.telemetry.index_overflows()
     }
 
     /// Lectura atomica lock-free (`Acquire`) del estado de captura.
@@ -438,9 +482,11 @@ impl ActiveCaptureSession {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_capture_windows(
     config: CaptureConfig,
     producer: AudioRingProducer,
+    boundary_producer: Option<SegmentBoundaryProducer>,
     stop_flag: Arc<AtomicBool>,
     stop_event: Arc<win_sync::EventHandle>,
     data_ready: Option<Arc<win_sync::EventHandle>>,
@@ -538,12 +584,22 @@ fn run_capture_windows(
     telemetry.set_stream_format(session.sample_rate(), session.channels());
 
     let max_packet_frames = (session.buffer_frames() as usize).max(1024);
-    let mut processor = match CapturePacketProcessor::new(
-        session.layout(),
-        max_packet_frames,
-        producer,
-        Arc::clone(&telemetry),
-    ) {
+    let processor_opt = match boundary_producer {
+        Some(bp) => CapturePacketProcessor::new_with_boundaries(
+            session.layout(),
+            max_packet_frames,
+            producer,
+            bp,
+            Arc::clone(&telemetry),
+        ),
+        None => CapturePacketProcessor::new(
+            session.layout(),
+            max_packet_frames,
+            producer,
+            Arc::clone(&telemetry),
+        ),
+    };
+    let mut processor = match processor_opt {
         Some(p) => p,
         None => {
             fail_before_loop(
@@ -848,7 +904,47 @@ mod tests {
             CaptureState::Disconnected | CaptureState::Faulted
         ));
         assert_eq!(engine.discontinuities_atomic(), 0);
+        assert_eq!(engine.marker_overruns_atomic(), 0);
         assert!(engine.telemetry_handle().errors() >= 1);
+        engine.stop();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_realtime_requires_boundaries_and_signals_terminal_state() {
+        use super::win_sync::EventHandle;
+        use super::{CaptureConfig, CaptureEngine, CaptureMode};
+        use crate::realtime::buffer::audio_ring_buffer;
+        use crate::realtime::segment::segment_boundary_channel;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let data_ready = Arc::new(EventHandle::new_auto_reset().unwrap());
+        let (producer, _consumer, _metrics) = audio_ring_buffer(256, 2).unwrap();
+        let (b_prod, _b_cons) = segment_boundary_channel(8).unwrap();
+        let mut engine = CaptureEngine::start_realtime(
+            CaptureConfig {
+                endpoint_id: "{nonexistent-artisdash-realtime-test}".to_string(),
+                mode: CaptureMode::EndpointLoopback,
+                buffer_duration_ms: 60,
+                wait_timeout_ms: 50,
+            },
+            producer,
+            b_prod,
+            Arc::clone(&data_ready),
+            None,
+        )
+        .unwrap();
+
+        let wait_res = unsafe { WaitForSingleObject(data_ready.raw(), 2_000) };
+        assert_eq!(wait_res.0, WAIT_OBJECT_0.0);
+        assert!(matches!(
+            engine.state(),
+            CaptureState::Disconnected | CaptureState::Faulted
+        ));
+        assert_eq!(engine.marker_overruns_atomic(), 0);
+        assert_eq!(engine.index_overflows_atomic(), 0);
         engine.stop();
     }
 }
