@@ -2,8 +2,8 @@ use artisdash_app_lib::realtime::buffer::audio_ring_buffer;
 use artisdash_app_lib::realtime::capture::AtomicCaptureTelemetry;
 use artisdash_app_lib::realtime::drift::{ClockDriftController, DriftControllerConfig};
 use artisdash_app_lib::realtime::processor::{
-    dsp_param_triple_buffer, processor_telemetry_channel, ParamWriter, PipelineBuildError,
-    PipelineErrorCode, PipelineState, ProcessBlockOutcome, ProcessingPipeline,
+    dsp_param_triple_buffer, processor_telemetry_channel, DiscontinuityWaitReason, ParamWriter,
+    PipelineBuildError, PipelineErrorCode, PipelineState, ProcessBlockOutcome, ProcessingPipeline,
     ProcessingPipelineConfig, ProcessorTelemetryReader, DEFAULT_DISCONTINUITY_FADE_FRAMES,
 };
 use artisdash_app_lib::realtime::segment::{
@@ -570,7 +570,9 @@ fn discontinuity_pending_backpressure_does_not_discard_or_double_count() {
     for _ in 0..5 {
         assert_eq!(
             rig.pipeline.process_block(),
-            ProcessBlockOutcome::DiscontinuityPending
+            ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForOutputSpace
+            )
         );
         assert_eq!(rig.pipeline.frames_consumed_total(), consumed_before);
         assert_eq!(rig.pipeline.discontinuity_events_total(), 0);
@@ -924,7 +926,9 @@ fn discontinuity_pending_blocked_by_full_output_marker_queue() {
     for _ in 0..5 {
         assert_eq!(
             rig.pipeline.process_block(),
-            ProcessBlockOutcome::DiscontinuityPending
+            ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForOutputMarkerSlot
+            )
         );
         assert_eq!(rig.pipeline.state(), PipelineState::DiscontinuityPending);
         assert_eq!(rig.tel_reader.state(), PipelineState::DiscontinuityPending);
@@ -1087,7 +1091,7 @@ fn empty_epoch_discontinuity_sets_discontinuity_pending_and_epoch_regression_fau
         .unwrap();
     assert_eq!(
         rig.pipeline.process_block(),
-        ProcessBlockOutcome::DiscontinuityPending
+        ProcessBlockOutcome::DiscontinuityPending(DiscontinuityWaitReason::WaitingForInput)
     );
     assert_eq!(rig.pipeline.state(), PipelineState::DiscontinuityPending);
     assert_eq!(rig.tel_reader.state(), PipelineState::DiscontinuityPending);

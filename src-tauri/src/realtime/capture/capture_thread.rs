@@ -502,6 +502,7 @@ fn run_capture_windows(
 
     if stop_flag.load(Ordering::Acquire) {
         telemetry.set_state(CaptureState::Stopped);
+        signal_data_ready(data_ready.as_deref(), &telemetry);
         return;
     }
 
@@ -704,6 +705,11 @@ fn run_capture_windows(
     session.stop();
     drop(session);
     telemetry.set_state(exit_state);
+    // En parada normal, senalizar el mismo `data_ready` compartido *despues* de publicar
+    // `CaptureState::Stopped` para que el worker despierte de inmediato sin esperar timeout.
+    if exit_state == CaptureState::Stopped {
+        signal_data_ready(data_ready.as_deref(), &telemetry);
+    }
 }
 
 #[cfg(windows)]
@@ -946,5 +952,190 @@ mod tests {
         assert_eq!(engine.marker_overruns_atomic(), 0);
         assert_eq!(engine.index_overflows_atomic(), 0);
         engine.stop();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_capture_windows_normal_stop_signals_shared_data_ready_after_state() {
+        use super::win_sync::EventHandle;
+        use super::{run_capture_windows, CaptureConfig, CaptureMode};
+        use crate::realtime::buffer::audio_ring_buffer;
+        use crate::realtime::capture::AtomicCaptureTelemetry;
+        use crate::realtime::segment::segment_boundary_channel;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let data_ready = Arc::new(EventHandle::new_auto_reset().unwrap());
+        let stop_event = Arc::new(EventHandle::new_manual_reset(true).unwrap());
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+        telemetry.set_state(CaptureState::Capturing);
+        let (producer, _consumer, _metrics) = audio_ring_buffer(256, 2).unwrap();
+        let (b_prod, _b_cons) = segment_boundary_channel(8).unwrap();
+
+        let cap_handle = std::thread::spawn({
+            let data_ready = Arc::clone(&data_ready);
+            let telemetry = Arc::clone(&telemetry);
+            move || {
+                run_capture_windows(
+                    CaptureConfig {
+                        endpoint_id: "{artisdash-m1-early-stop-test}".to_string(),
+                        mode: CaptureMode::EndpointLoopback,
+                        buffer_duration_ms: 60,
+                        wait_timeout_ms: 50,
+                    },
+                    producer,
+                    Some(b_prod),
+                    stop_flag,
+                    stop_event,
+                    Some(data_ready),
+                    telemetry,
+                    None,
+                );
+            }
+        });
+
+        let wait_res = unsafe { WaitForSingleObject(data_ready.raw(), 2_000) };
+        assert_eq!(wait_res.0, WAIT_OBJECT_0.0);
+        // Al despertar, `CaptureState::Stopped` ya debe estar publicado con `Release`.
+        assert_eq!(telemetry.state(), CaptureState::Stopped);
+        cap_handle.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normal_capture_stop_wakes_processor_worker_via_shared_data_ready_without_timeout() {
+        use super::win_sync::EventHandle;
+        use super::{run_capture_windows, CaptureConfig, CaptureMode};
+        use crate::realtime::asrc::{AdaptiveResampler, AsrcConfig};
+        use crate::realtime::buffer::audio_ring_buffer;
+        use crate::realtime::capture::AtomicCaptureTelemetry;
+        use crate::realtime::drift::{ClockDriftController, DriftControllerConfig};
+        use crate::realtime::processor::{
+            dsp_param_triple_buffer, processor_telemetry_channel, ProcessingPipeline,
+            ProcessingPipelineConfig, ProcessorWorkerConfig, ProcessorWorkerState,
+            RealtimeProcessorEngine,
+        };
+        use crate::realtime::segment::segment_boundary_channel;
+        use artisdash_dsp::{DspEngine, DspParams, LimiterParams};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let sr = 48_000;
+        let ch = 2;
+        let chunk = 256;
+        let (cap_prod, in_cons, _) = audio_ring_buffer(4_096, ch).unwrap();
+        let (out_prod, _out_cons, _) = audio_ring_buffer(4_096, ch).unwrap();
+        let (in_b_prod, in_b_cons) = segment_boundary_channel(16).unwrap();
+        let (out_b_prod, _out_b_cons) = segment_boundary_channel(16).unwrap();
+        let capture_telemetry = Arc::new(AtomicCaptureTelemetry::new());
+        capture_telemetry.set_state(CaptureState::Capturing);
+
+        let unity = DspParams {
+            bypass: false,
+            input_gain_db: 0.0,
+            output_gain_db: 0.0,
+            limiter: LimiterParams {
+                enabled: false,
+                lookahead_ms: 0.0,
+                ..LimiterParams::default()
+            },
+            ..DspParams::default()
+        };
+        let asrc = AdaptiveResampler::new(AsrcConfig::balanced(sr, sr, ch, chunk)).unwrap();
+        let drift = ClockDriftController::new(DriftControllerConfig::default());
+        let dsp = DspEngine::new_realtime(sr, ch, unity).unwrap();
+        let (_param_writer, param_reader) = dsp_param_triple_buffer(unity);
+        let (tel_writer, _tel_reader) = processor_telemetry_channel();
+
+        let pipeline = ProcessingPipeline::new(
+            ProcessingPipelineConfig::balanced(sr, sr, ch, chunk, 512),
+            in_cons,
+            in_b_cons,
+            Arc::clone(&capture_telemetry),
+            asrc,
+            drift,
+            dsp,
+            param_reader,
+            out_prod,
+            out_b_prod,
+            tel_writer,
+        )
+        .unwrap();
+
+        let data_ready = Arc::new(EventHandle::new_auto_reset().unwrap());
+        let mut worker = RealtimeProcessorEngine::start_with_event(
+            ProcessorWorkerConfig {
+                // Timeout amplio: solo limite de seguridad para detectar espera innecesaria.
+                wait_timeout_ms: 4_000,
+                ..Default::default()
+            },
+            pipeline,
+            Arc::clone(&data_ready),
+        )
+        .unwrap();
+
+        let start_deadline = Instant::now() + Duration::from_secs(2);
+        while worker.state() != ProcessorWorkerState::Running {
+            assert!(
+                Instant::now() < start_deadline,
+                "el worker no paso a Running dentro del limite de seguridad"
+            );
+            std::thread::yield_now();
+        }
+        assert!(worker.exit_summary().is_none());
+
+        // Parada normal real de `run_capture_windows` compartiendo el mismo `data_ready`
+        // (sin senalizacion manual desde el test).
+        let stop_flag = Arc::new(AtomicBool::new(true));
+        let stop_event = Arc::new(EventHandle::new_manual_reset(true).unwrap());
+        let t0 = Instant::now();
+        let cap_handle = std::thread::spawn({
+            let data_ready = Arc::clone(&data_ready);
+            let capture_telemetry = Arc::clone(&capture_telemetry);
+            move || {
+                run_capture_windows(
+                    CaptureConfig {
+                        endpoint_id: "{artisdash-m1-worker-wakeup-test}".to_string(),
+                        mode: CaptureMode::EndpointLoopback,
+                        buffer_duration_ms: 60,
+                        wait_timeout_ms: 50,
+                    },
+                    cap_prod,
+                    Some(in_b_prod),
+                    stop_flag,
+                    stop_event,
+                    Some(data_ready),
+                    capture_telemetry,
+                    None,
+                );
+            }
+        });
+
+        let stop_deadline = Instant::now() + Duration::from_secs(2);
+        while worker.is_running() {
+            assert!(
+                Instant::now() < stop_deadline,
+                "el worker no desperto tras parada normal de captura"
+            );
+            std::thread::yield_now();
+        }
+        let elapsed = t0.elapsed();
+        cap_handle.join().unwrap();
+        worker.stop();
+
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "el worker tardo demasiado frente a wait_timeout_ms=4000: {elapsed:?}"
+        );
+        assert_eq!(capture_telemetry.state(), CaptureState::Stopped);
+        let summary = worker.exit_summary().unwrap();
+        assert_eq!(summary.exit_state, ProcessorWorkerState::CaptureStopped);
+        assert_eq!(summary.capture_state_at_exit, CaptureState::Stopped);
+        assert_eq!(summary.wait_timeouts_total, 0);
+        assert!(!summary.truncated_discontinuity_at_exit);
     }
 }

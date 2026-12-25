@@ -132,6 +132,27 @@ impl ProcessingPipelineConfig {
     }
 }
 
+/// Causa exacta por la que [`ProcessingPipeline::process_block`] devolvio
+/// [`ProcessBlockOutcome::DiscontinuityPending`].
+///
+/// Permite que el worker distinga entre una espera irrecuperable cuando la captura ya
+/// termino (`WaitingForInput`) y esperas recuperables al drenar la salida
+/// (`WaitingForOutputSpace` y `WaitingForOutputMarkerSlot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscontinuityWaitReason {
+    /// Causa A: `SPSC_in` aun no contiene `delta` frames hasta la frontera pendiente.
+    ///
+    /// Si la captura ya esta en estado terminal (`Stopped`, `Disconnected` o `Faulted`),
+    /// no llegaran mas frames de entrada y la espera es irrecuperable.
+    WaitingForInput,
+    /// Causa B: `SPSC_out` no tiene espacio suficiente para el fade-out (`tail_len`).
+    ///
+    /// En esta ruta tambien se incrementa `output_full_events` en la telemetria del pipeline.
+    WaitingForOutputSpace,
+    /// Causa C: `SPSC_out_markers` no tiene un slot libre para la frontera de salida.
+    WaitingForOutputMarkerSlot,
+}
+
 /// Resultado explicito de una invocacion a [`ProcessingPipeline::process_block`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessBlockOutcome {
@@ -156,8 +177,8 @@ pub enum ProcessBlockOutcome {
         needed_frames: usize,
         free_frames: usize,
     },
-    /// Discontinuidad pendiente esperando `c1_available >= delta` o reserva en salida.
-    DiscontinuityPending,
+    /// Discontinuidad pendiente esperando entrada hasta la frontera o reserva en salida.
+    DiscontinuityPending(DiscontinuityWaitReason),
     /// Discontinuidad procesada limpiamente.
     DiscontinuityHandled {
         discarded_frames: u64,
@@ -496,6 +517,18 @@ impl ProcessingPipeline {
         self.tail_len
     }
 
+    /// Snapshot puntual de frames disponibles en `SPSC_in` (util para diagnostico de cierre).
+    #[inline]
+    pub fn in_available_frames(&self) -> usize {
+        self.in_consumer.available_frames()
+    }
+
+    /// Referencia compartida al `AtomicCaptureTelemetry` asociado a este pipeline.
+    #[inline]
+    pub fn capture_telemetry(&self) -> &Arc<AtomicCaptureTelemetry> {
+        &self.capture_telemetry
+    }
+
     pub fn fixed_lookahead_frames(&self) -> usize {
         self.dsp.fixed_lookahead_frames()
     }
@@ -807,7 +840,9 @@ impl ProcessingPipeline {
             {
                 return ProcessBlockOutcome::Faulted(self.last_error);
             }
-            return ProcessBlockOutcome::DiscontinuityPending;
+            return ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForInput,
+            );
         }
 
         let discarded = match self.discard_input_frames(delta_usize) {
@@ -899,7 +934,9 @@ impl ProcessingPipeline {
             {
                 return ProcessBlockOutcome::Faulted(self.last_error);
             }
-            return ProcessBlockOutcome::DiscontinuityPending;
+            return ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForInput,
+            );
         }
 
         if !self.has_emitted_audio_in_current_epoch {
@@ -910,10 +947,14 @@ impl ProcessingPipeline {
         let out_free = self.out_producer.free_frames();
         if out_free < required_out_frames {
             self.telemetry.record_output_full();
-            return ProcessBlockOutcome::DiscontinuityPending;
+            return ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForOutputSpace,
+            );
         }
         if self.out_marker_producer.free_slots() < 1 {
-            return ProcessBlockOutcome::DiscontinuityPending;
+            return ProcessBlockOutcome::DiscontinuityPending(
+                DiscontinuityWaitReason::WaitingForOutputMarkerSlot,
+            );
         }
 
         // Todas las reservas estan garantizadas antes de descartar SPSC_in o retirar marcas.

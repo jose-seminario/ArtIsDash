@@ -20,12 +20,16 @@ pub use capture::{
     PacketConversionStats, SampleLayout,
 };
 pub use drift::{corrected_ratio_from, ClockDriftController, DriftControllerConfig, DriftStep};
+#[cfg(windows)]
+pub use processor::DataReadyNotifier;
 pub use processor::{
-    dsp_param_triple_buffer, processor_telemetry_channel, ParamReader, ParamWriter,
-    PipelineBuildError, PipelineErrorCode, PipelineState, ProcessBlockOutcome, ProcessingPipeline,
-    ProcessingPipelineConfig, ProcessorBlockSample, ProcessorTelemetryReader,
-    ProcessorTelemetrySnapshot, ProcessorTelemetryWriter, DEFAULT_DISCARD_CHUNK_FRAMES,
-    DEFAULT_DISCONTINUITY_FADE_FRAMES,
+    dsp_param_triple_buffer, processor_telemetry_channel, DiscontinuityWaitReason, ParamReader,
+    ParamWriter, PipelineBuildError, PipelineErrorCode, PipelineState, ProcessBlockOutcome,
+    ProcessingPipeline, ProcessingPipelineConfig, ProcessorBlockSample, ProcessorTelemetryReader,
+    ProcessorTelemetrySnapshot, ProcessorTelemetryWriter, ProcessorWorkerConfig,
+    ProcessorWorkerError, ProcessorWorkerState, RealtimeProcessorEngine, WorkerExitSummary,
+    DEFAULT_DISCARD_CHUNK_FRAMES, DEFAULT_DISCONTINUITY_FADE_FRAMES, DEFAULT_MAX_BLOCKS_PER_WAKE,
+    DEFAULT_WORKER_WAIT_TIMEOUT_MS,
 };
 pub use routing::RoutingGuard;
 pub use segment::{
