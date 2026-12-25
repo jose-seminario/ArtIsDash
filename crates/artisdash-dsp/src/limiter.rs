@@ -118,10 +118,10 @@ impl PeakLimiter {
             let write_offset = self.write_pos * self.channels;
             let read_offset = read_pos * self.channels;
 
-            for ch in 0..self.channels {
-                let incoming = frame[ch];
+            for (ch, sample) in frame.iter_mut().enumerate().take(self.channels) {
+                let incoming = *sample;
                 self.delay_buf[write_offset + ch] = incoming;
-                frame[ch] = self.delay_buf[read_offset + ch];
+                *sample = self.delay_buf[read_offset + ch];
             }
             self.write_pos = (self.write_pos + 1) % cap_len;
         }
