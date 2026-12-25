@@ -20,7 +20,13 @@ pub use capture::{
     PacketConversionStats, SampleLayout,
 };
 pub use drift::{corrected_ratio_from, ClockDriftController, DriftControllerConfig, DriftStep};
-pub use processor::{dsp_param_triple_buffer, ParamReader, ParamWriter};
+pub use processor::{
+    dsp_param_triple_buffer, processor_telemetry_channel, ParamReader, ParamWriter,
+    PipelineBuildError, PipelineErrorCode, PipelineState, ProcessBlockOutcome, ProcessingPipeline,
+    ProcessingPipelineConfig, ProcessorBlockSample, ProcessorTelemetryReader,
+    ProcessorTelemetrySnapshot, ProcessorTelemetryWriter, DEFAULT_DISCARD_CHUNK_FRAMES,
+    DEFAULT_DISCONTINUITY_FADE_FRAMES,
+};
 pub use routing::RoutingGuard;
 pub use segment::{
     segment_boundary_channel, BoundaryFlags, SegmentBoundary, SegmentBoundaryConsumer,
