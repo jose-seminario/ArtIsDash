@@ -7,6 +7,7 @@ pub mod drift;
 pub mod processor;
 pub mod routing;
 pub mod segment;
+pub mod session;
 pub mod simulation;
 pub mod telemetry;
 pub mod types;
@@ -36,6 +37,11 @@ pub use segment::{
     segment_boundary_channel, BoundaryFlags, SegmentBoundary, SegmentBoundaryConsumer,
     SegmentBoundaryProducer, BOUNDARY_DISCONTINUITY, BOUNDARY_REBUILD, BOUNDARY_RECOVERY,
     DEFAULT_BOUNDARY_CAPACITY, MAX_BOUNDARY_CAPACITY,
+};
+pub use session::{
+    RealtimeCapturePipelineSession, RealtimeOutputHandle, RealtimeSessionConfig,
+    RealtimeSessionError, RealtimeSessionReport, DEFAULT_SESSION_CHUNK_FRAMES,
+    DEFAULT_SESSION_PREFILL_FRAMES, DEFAULT_SESSION_RING_FRAMES, DEFAULT_WORKER_DRAIN_TIMEOUT,
 };
 pub use simulation::{run_drift_simulation, DriftSimulationConfig, DriftSimulationResult};
 pub use telemetry::{AtomicSyncTelemetry, SyncTelemetrySnapshot};

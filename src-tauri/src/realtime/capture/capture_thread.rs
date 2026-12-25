@@ -158,6 +158,7 @@ impl CaptureEngine {
             config,
             producer,
             supervisor_signal,
+            Arc::new(AtomicCaptureTelemetry::new()),
             #[cfg(windows)]
             None,
             #[cfg(windows)]
@@ -182,7 +183,14 @@ impl CaptureEngine {
         supervisor_signal: Option<Arc<NotificationSignal>>,
         data_ready: Option<Arc<win_sync::EventHandle>>,
     ) -> Result<Self, CaptureError> {
-        Self::start_impl(config, producer, supervisor_signal, None, data_ready)
+        Self::start_impl(
+            config,
+            producer,
+            supervisor_signal,
+            Arc::new(AtomicCaptureTelemetry::new()),
+            None,
+            data_ready,
+        )
     }
 
     /// Constructor de produccion para 6D-2: exige obligatoriamente `boundary_producer`
@@ -192,7 +200,7 @@ impl CaptureEngine {
         not(test),
         expect(
             dead_code,
-            reason = "Paso 1 de Fase 2 prepara la API obligatoria para el worker de Paso 7"
+            reason = "Conveniencia interna usada por tests; session.rs usa start_realtime_with_telemetry"
         )
     )]
     pub(crate) fn start_realtime(
@@ -202,10 +210,33 @@ impl CaptureEngine {
         data_ready: Arc<win_sync::EventHandle>,
         supervisor_signal: Option<Arc<NotificationSignal>>,
     ) -> Result<Self, CaptureError> {
+        Self::start_realtime_with_telemetry(
+            config,
+            producer,
+            boundary_producer,
+            Arc::new(AtomicCaptureTelemetry::new()),
+            data_ready,
+            supervisor_signal,
+        )
+    }
+
+    /// Constructor de sesion integrada 6D-2 (Paso 8): permite compartir el mismo
+    /// `Arc<AtomicCaptureTelemetry>` entre `CaptureEngine`, `ProcessingPipeline` y
+    /// `RealtimeProcessorEngine`.
+    #[cfg(windows)]
+    pub(crate) fn start_realtime_with_telemetry(
+        config: CaptureConfig,
+        producer: AudioRingProducer,
+        boundary_producer: SegmentBoundaryProducer,
+        telemetry: Arc<AtomicCaptureTelemetry>,
+        data_ready: Arc<win_sync::EventHandle>,
+        supervisor_signal: Option<Arc<NotificationSignal>>,
+    ) -> Result<Self, CaptureError> {
         Self::start_impl(
             config,
             producer,
             supervisor_signal,
+            telemetry,
             Some(boundary_producer),
             Some(data_ready),
         )
@@ -215,13 +246,13 @@ impl CaptureEngine {
         config: CaptureConfig,
         producer: AudioRingProducer,
         supervisor_signal: Option<Arc<NotificationSignal>>,
+        telemetry: Arc<AtomicCaptureTelemetry>,
         #[cfg(windows)] boundary_producer: Option<SegmentBoundaryProducer>,
         #[cfg(windows)] data_ready: Option<Arc<win_sync::EventHandle>>,
     ) -> Result<Self, CaptureError> {
         config.validate()?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let telemetry = Arc::new(AtomicCaptureTelemetry::new());
         let buffer_metrics = Arc::clone(producer.metrics());
         telemetry.set_state(CaptureState::Starting);
 
