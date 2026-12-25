@@ -4,6 +4,7 @@ pub mod buffer;
 pub mod capture;
 pub mod devices;
 pub mod drift;
+pub mod processor;
 pub mod routing;
 pub mod segment;
 pub mod simulation;
@@ -19,6 +20,7 @@ pub use capture::{
     PacketConversionStats, SampleLayout,
 };
 pub use drift::{corrected_ratio_from, ClockDriftController, DriftControllerConfig, DriftStep};
+pub use processor::{dsp_param_triple_buffer, ParamReader, ParamWriter};
 pub use routing::RoutingGuard;
 pub use segment::{
     segment_boundary_channel, BoundaryFlags, SegmentBoundary, SegmentBoundaryConsumer,
