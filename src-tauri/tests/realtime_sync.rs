@@ -1,6 +1,6 @@
 use artisdash_app_lib::realtime::{
-    audio_ring_buffer, run_drift_simulation, AdaptiveResampler, AsrcConfig, ClockDriftController,
-    DriftControllerConfig, DriftSimulationConfig,
+    audio_ring_buffer, run_drift_simulation, AdaptiveResampler, AsrcConfig, AsrcError,
+    AsrcProcessStatus, ClockDriftController, DriftControllerConfig, DriftSimulationConfig,
 };
 
 #[test]
@@ -267,4 +267,375 @@ fn drift_simulation_recovers_from_near_empty_and_near_full_buffer() {
         assert!(res.telemetry.corrected_ratio.is_finite() && res.telemetry.corrected_ratio > 0.0);
         assert!(res.max_sample_delta < 0.2);
     }
+}
+
+#[test]
+fn try_process_handles_empty_and_partial_ring_without_consuming_or_corrupting() {
+    let mut asrc = AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, 2, 256)).unwrap();
+    let needed = asrc.input_frames_next();
+    assert!(asrc.input_frames_max() >= needed);
+
+    let (mut prod, mut cons, metrics) = audio_ring_buffer(2048, 2).unwrap();
+    let sentinel = 0.777_f32;
+    let mut out = vec![sentinel; 256 * 2];
+
+    // 1. Ring vacio: InsufficientInput, sin consumo, sin underrun y salida intacta.
+    assert_eq!(
+        asrc.try_process_from_ring(&mut cons, &mut out).unwrap(),
+        AsrcProcessStatus::InsufficientInput {
+            needed,
+            available: 0
+        }
+    );
+    assert_eq!(cons.available_frames(), 0);
+    assert_eq!(metrics.frames_read(), 0);
+    assert_eq!(metrics.underruns(), 0);
+    assert!(out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+
+    // process_from_ring() tambien debe rechazar sin consumir ni introducir ceros.
+    assert!(matches!(
+        asrc.process_from_ring(&mut cons, &mut out),
+        Err(AsrcError::InsufficientInput {
+            needed: n,
+            available: 0
+        }) if n == needed
+    ));
+    assert_eq!(metrics.underruns(), 0);
+    assert!(out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+
+    // 2. Ring con `needed - 1` frames: sin consumo parcial, sin aumento de metricas.
+    let partial_frames = needed - 1;
+    let mut input = vec![0.0_f32; partial_frames * 2];
+    for f in 0..partial_frames {
+        input[f * 2] = (f as f32) * 0.001;
+        input[f * 2 + 1] = -((f as f32) * 0.001);
+    }
+    assert_eq!(prod.push_frames(&input), partial_frames);
+    assert_eq!(
+        asrc.try_process_from_ring(&mut cons, &mut out).unwrap(),
+        AsrcProcessStatus::InsufficientInput {
+            needed,
+            available: partial_frames
+        }
+    );
+    assert_eq!(cons.available_frames(), partial_frames);
+    assert_eq!(metrics.frames_read(), 0);
+    assert_eq!(metrics.underruns(), 0);
+    assert!(out.iter().all(|&s| s.to_bits() == sentinel.to_bits()));
+
+    // 3. Al completar el frame faltante, procesa el bloque exacto conservando los datos previos.
+    assert_eq!(prod.push_frames(&[0.5_f32, -0.5_f32]), 1);
+    let status = asrc.try_process_from_ring(&mut cons, &mut out).unwrap();
+    assert_eq!(
+        status,
+        AsrcProcessStatus::Processed {
+            consumed: needed,
+            written: 256
+        }
+    );
+    assert_eq!(cons.available_frames(), 0);
+    assert_eq!(metrics.frames_read(), needed as u64);
+    assert_eq!(metrics.underruns(), 0);
+    assert!(out.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn try_process_preserves_sinc_continuity_across_insufficient_input_and_recovery() {
+    for (in_sr, out_sr) in [(48_000_u32, 48_000_u32), (44_100_u32, 48_000_u32)] {
+        let total_in_frames = 4096_usize;
+        let mut signal = vec![0.0_f32; total_in_frames * 2];
+        for f in 0..total_in_frames {
+            let s = (0.5
+                * (2.0 * std::f64::consts::PI * 500.0 * (f as f64) / f64::from(in_sr)).sin())
+                as f32;
+            signal[f * 2] = s;
+            signal[f * 2 + 1] = -s;
+        }
+
+        // Referencia continua sin pausa.
+        let mut ref_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(in_sr, out_sr, 2, 256)).unwrap();
+        let (mut ref_prod, mut ref_cons, _) = audio_ring_buffer(8192, 2).unwrap();
+        assert_eq!(ref_prod.push_frames(&signal), total_in_frames);
+
+        let mut test_asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(in_sr, out_sr, 2, 256)).unwrap();
+        let (mut test_prod, mut test_cons, test_metrics) = audio_ring_buffer(8192, 2).unwrap();
+
+        let mut ref_out = vec![0.0_f32; 256 * 2];
+        let mut test_out = vec![0.0_f32; 256 * 2];
+
+        // Alimentar inicialmente solo el primer bloque + (needed_2 - 1) para forzar InsufficientInput.
+        let n1 = test_asrc.input_frames_next();
+        let mut fed = n1;
+        assert_eq!(test_prod.push_frames(&signal[..fed * 2]), fed);
+
+        assert_eq!(
+            ref_asrc
+                .try_process_from_ring(&mut ref_cons, &mut ref_out)
+                .unwrap(),
+            AsrcProcessStatus::Processed {
+                consumed: n1,
+                written: 256
+            }
+        );
+        assert_eq!(
+            test_asrc
+                .try_process_from_ring(&mut test_cons, &mut test_out)
+                .unwrap(),
+            AsrcProcessStatus::Processed {
+                consumed: n1,
+                written: 256
+            }
+        );
+
+        let n2 = test_asrc.input_frames_next();
+        let partial = n2 - 1;
+        assert_eq!(
+            test_prod.push_frames(&signal[fed * 2..(fed + partial) * 2]),
+            partial
+        );
+        fed += partial;
+
+        // Provocar tres intentos insuficientes consecutivos: no debe mutar el estado del sinc.
+        for _ in 0..3 {
+            assert_eq!(
+                test_asrc
+                    .try_process_from_ring(&mut test_cons, &mut test_out)
+                    .unwrap(),
+                AsrcProcessStatus::InsufficientInput {
+                    needed: n2,
+                    available: partial
+                }
+            );
+        }
+        assert_eq!(test_metrics.underruns(), 0);
+
+        // Recuperar alimentando el resto de la senoide y verificar igualdad exacta bit a bit.
+        let rest = total_in_frames - fed;
+        assert_eq!(test_prod.push_frames(&signal[fed * 2..]), rest);
+
+        for _ in 0..4 {
+            let r = ref_asrc
+                .try_process_from_ring(&mut ref_cons, &mut ref_out)
+                .unwrap();
+            let t = test_asrc
+                .try_process_from_ring(&mut test_cons, &mut test_out)
+                .unwrap();
+            assert_eq!(r, t);
+            for (&a, &b) in ref_out.iter().zip(test_out.iter()) {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "continuidad sinc rota tras InsufficientInput en {in_sr}->{out_sr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn try_process_supports_mono_stereo_6ch_8ch_and_validates_errors() {
+    for channels in [1_usize, 2, 6, 8] {
+        let mut asrc =
+            AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, channels, 256)).unwrap();
+        let (mut prod, mut cons, _) = audio_ring_buffer(4096, channels).unwrap();
+        let in_frames = 2048_usize;
+        let mut input = vec![0.0_f32; in_frames * channels];
+        for f in 0..in_frames {
+            let base =
+                (0.4 * (2.0 * std::f64::consts::PI * 440.0 * (f as f64) / 44_100.0).sin()) as f32;
+            for ch in 0..channels {
+                // Polaridad alterna y escala distinta por canal para verificar separacion exacta.
+                let sign = if ch % 2 == 0 { 1.0 } else { -1.0 };
+                let scale = 1.0 - (ch as f32) * 0.08;
+                input[f * channels + ch] = base * sign * scale;
+            }
+        }
+        assert_eq!(prod.push_frames(&input), in_frames);
+
+        // Buffer de salida insuficiente -> error sin consumir.
+        let before = cons.available_frames();
+        let mut too_small = vec![0.0_f32; channels * 10];
+        assert!(matches!(
+            asrc.try_process_from_ring(&mut cons, &mut too_small),
+            Err(AsrcError::OutputBufferTooSmall { .. })
+        ));
+        assert_eq!(cons.available_frames(), before);
+
+        let mut out = vec![0.0_f32; 256 * channels];
+        let mut processed_blocks = 0_usize;
+        while let AsrcProcessStatus::Processed { written, .. } =
+            asrc.try_process_from_ring(&mut cons, &mut out).unwrap()
+        {
+            assert_eq!(written, 256);
+            assert!(out.iter().all(|s| s.is_finite()));
+            if channels >= 2 && processed_blocks >= 1 {
+                for frame in out.chunks_exact(channels) {
+                    let ch0 = frame[0];
+                    let ch1 = frame[1];
+                    let expected_ch1 = ch0 * (-0.92);
+                    assert!(
+                        (ch1 - expected_ch1).abs() < 1e-4,
+                        "ch={channels} separacion/polaridad incorrecta: ch0={ch0}, ch1={ch1}"
+                    );
+                }
+            }
+            processed_blocks += 1;
+        }
+        assert!(processed_blocks >= 2);
+    }
+
+    // Mismatch de canales entre AudioRingConsumer y AdaptiveResampler.
+    let mut asrc_st = AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, 2, 256)).unwrap();
+    let (mut prod_6, mut cons_6, metrics_6) = audio_ring_buffer(2048, 6).unwrap();
+    assert_eq!(prod_6.push_frames(&vec![0.1_f32; 512 * 6]), 512);
+    let mut out_st = vec![0.0_f32; 256 * 2];
+    assert!(matches!(
+        asrc_st.try_process_from_ring(&mut cons_6, &mut out_st),
+        Err(AsrcError::ChannelMismatch {
+            expected: 2,
+            actual: 6
+        })
+    ));
+    assert_eq!(cons_6.available_frames(), 512);
+    assert_eq!(metrics_6.frames_read(), 0);
+}
+
+#[test]
+fn reset_restores_nominal_ratio_and_sanitizes_non_finite_samples() {
+    let mut asrc = AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+    let nom = asrc.nominal_ratio();
+
+    // Drift positivo -> reset -> nominal exacto.
+    let r_pos = asrc.set_drift_correction(200e-6).unwrap();
+    assert!(r_pos < nom);
+    asrc.reset();
+    assert_eq!(asrc.current_correction_rel().to_bits(), 0.0_f64.to_bits());
+    assert_eq!(asrc.current_ratio().to_bits(), nom.to_bits());
+
+    // Drift negativo -> reset -> nominal exacto.
+    let r_neg = asrc.set_drift_correction(-200e-6).unwrap();
+    assert!(r_neg > nom);
+    asrc.reset();
+    assert_eq!(asrc.current_correction_rel().to_bits(), 0.0_f64.to_bits());
+    assert_eq!(asrc.current_ratio().to_bits(), nom.to_bits());
+
+    // Comprobar que tras reset el primer bloque coincide bit-exact con una instancia limpia.
+    let mut clean = AdaptiveResampler::new(AsrcConfig::balanced(44_100, 48_000, 2, 256)).unwrap();
+    assert_eq!(asrc.input_frames_next(), clean.input_frames_next());
+
+    let n = asrc.input_frames_next();
+    let mut signal = vec![0.0_f32; n * 2];
+    for f in 0..n {
+        let s = (0.3 * (2.0 * std::f64::consts::PI * 1000.0 * (f as f64) / 44_100.0).sin()) as f32;
+        signal[f * 2] = s;
+        signal[f * 2 + 1] = s;
+    }
+
+    let (mut p1, mut c1, _) = audio_ring_buffer(2048, 2).unwrap();
+    let (mut p2, mut c2, _) = audio_ring_buffer(2048, 2).unwrap();
+    assert_eq!(p1.push_frames(&signal), n);
+    assert_eq!(p2.push_frames(&signal), n);
+
+    let mut o1 = vec![0.0_f32; 256 * 2];
+    let mut o2 = vec![0.0_f32; 256 * 2];
+    assert!(matches!(
+        asrc.try_process_from_ring(&mut c1, &mut o1).unwrap(),
+        AsrcProcessStatus::Processed { written: 256, .. }
+    ));
+    assert!(matches!(
+        clean.try_process_from_ring(&mut c2, &mut o2).unwrap(),
+        AsrcProcessStatus::Processed { written: 256, .. }
+    ));
+    for (&a, &b) in o1.iter().zip(o2.iter()) {
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+
+    // Inyectar NaN, +Inf y -Inf: deben sanitizarse a 0.0 sin contaminar la salida ni bloques futuros.
+    let n_bad = asrc.input_frames_next();
+    let mut bad = vec![0.2_f32; n_bad * 2];
+    bad[0] = f32::NAN;
+    bad[1] = f32::INFINITY;
+    bad[2] = f32::NEG_INFINITY;
+    bad[10] = f32::NAN;
+    assert_eq!(p1.push_frames(&bad), n_bad);
+    assert!(matches!(
+        asrc.try_process_from_ring(&mut c1, &mut o1).unwrap(),
+        AsrcProcessStatus::Processed { written: 256, .. }
+    ));
+    assert!(o1.iter().all(|s| s.is_finite()));
+
+    let n_after = asrc.input_frames_next();
+    assert_eq!(p1.push_frames(&vec![0.1_f32; n_after * 2]), n_after);
+    assert!(matches!(
+        asrc.try_process_from_ring(&mut c1, &mut o1).unwrap(),
+        AsrcProcessStatus::Processed { written: 256, .. }
+    ));
+    assert!(o1.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn try_process_concurrent_spsc_producer_and_consumer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    let (mut prod, mut cons, metrics) = audio_ring_buffer(4096, 2).unwrap();
+    let mut asrc = AdaptiveResampler::new(AsrcConfig::balanced(48_000, 48_000, 2, 256)).unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_prod = Arc::clone(&done);
+    let target_frames = 48_000_usize;
+
+    let producer_handle = thread::spawn(move || {
+        let mut produced = 0_usize;
+        let mut buf = vec![0.0_f32; 128 * 2];
+        while produced < target_frames {
+            let chunk = (target_frames - produced).min(128);
+            for f in 0..chunk {
+                let idx = produced + f;
+                let s = (0.4
+                    * (2.0 * std::f64::consts::PI * 1000.0 * (idx as f64) / 48_000.0).sin())
+                    as f32;
+                buf[f * 2] = s;
+                buf[f * 2 + 1] = -s;
+            }
+            let w = prod.push_frames(&buf[..chunk * 2]);
+            produced += w;
+            if w == 0 {
+                thread::yield_now();
+            }
+        }
+        done_prod.store(true, Ordering::Release);
+        produced
+    });
+
+    let mut out = vec![0.0_f32; 256 * 2];
+    let mut blocks_ok = 0_u64;
+    let mut insufficient_count = 0_u64;
+    loop {
+        match asrc.try_process_from_ring(&mut cons, &mut out).unwrap() {
+            AsrcProcessStatus::Processed { written, .. } => {
+                assert_eq!(written, 256);
+                assert!(out.iter().all(|s| s.is_finite()));
+                blocks_ok += 1;
+            }
+            AsrcProcessStatus::InsufficientInput { .. } => {
+                insufficient_count += 1;
+                if done.load(Ordering::Acquire)
+                    && cons.available_frames() < asrc.input_frames_next()
+                {
+                    break;
+                }
+                thread::yield_now();
+            }
+        }
+    }
+
+    let produced = producer_handle.join().unwrap();
+    assert_eq!(produced, target_frames);
+    assert!(blocks_ok >= 150, "demasiados pocos bloques: {blocks_ok}");
+    assert_eq!(metrics.underruns(), 0);
+    // Puede haber `InsufficientInput` esperados mientras el productor avanza.
+    let _ = insufficient_count;
 }

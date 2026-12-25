@@ -9,7 +9,7 @@ pub mod simulation;
 pub mod telemetry;
 pub mod types;
 
-pub use asrc::{AdaptiveResampler, AsrcConfig, AsrcError, MAX_ASRC_CHANNELS};
+pub use asrc::{AdaptiveResampler, AsrcConfig, AsrcError, AsrcProcessStatus, MAX_ASRC_CHANNELS};
 pub use backend::AudioBackend;
 pub use buffer::{audio_ring_buffer, AudioRingConsumer, AudioRingProducer, BufferMetrics};
 pub use capture::{
