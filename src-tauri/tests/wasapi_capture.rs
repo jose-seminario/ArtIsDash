@@ -298,3 +298,181 @@ fn capture_config_validation_and_safe_shutdown_with_supervisor_signal() {
     assert!(signal.is_dirty());
     service.shutdown();
 }
+
+#[test]
+fn atomic_telemetry_getters_match_snapshot_without_rwlock() {
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, _consumer, metrics) = audio_ring_buffer(32, 2).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    telemetry.set_stream_format(48_000, 2);
+    telemetry.set_state(CaptureState::Capturing);
+    telemetry.record_timeout();
+    let mut processor =
+        CapturePacketProcessor::new(layout, 16, producer, Arc::clone(&telemetry)).unwrap();
+
+    // Paquete silencioso + paquete con NaN y discontinuidad.
+    assert_eq!(processor.process_packet(&[], 2, true, false).unwrap(), 2);
+    let mut raw = Vec::new();
+    for v in [0.25_f32, f32::NAN, -0.5, f32::INFINITY] {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(processor.process_packet(&raw, 2, false, true).unwrap(), 2);
+
+    let snap = telemetry.snapshot(Some(&metrics));
+    assert_eq!(telemetry.frames_captured(), snap.frames_captured);
+    assert_eq!(telemetry.packets_received(), snap.packets_received);
+    assert_eq!(telemetry.silent_packets(), snap.silent_packets);
+    assert_eq!(telemetry.discontinuities(), snap.discontinuities);
+    assert_eq!(telemetry.errors(), snap.errors);
+    assert_eq!(telemetry.timeouts(), snap.timeouts);
+    assert_eq!(telemetry.non_finite_sanitized(), snap.non_finite_sanitized);
+    assert_eq!(telemetry.sample_rate(), snap.sample_rate);
+    assert_eq!(telemetry.channels(), snap.channels);
+    assert_eq!(telemetry.state(), snap.capture_state);
+    assert_eq!(telemetry.discontinuities(), 1);
+    assert_eq!(telemetry.non_finite_sanitized(), 2);
+}
+
+#[test]
+fn discontinuity_multi_block_empty_overrun_and_truncated_packet_semantics() {
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let (producer, mut consumer, metrics) = audio_ring_buffer(6, 2).unwrap();
+    let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+    // max_packet_frames = 2 -> un paquete de 5 frames se divide en 3 sub-bloques.
+    let mut processor =
+        CapturePacketProcessor::new(layout, 2, producer, Arc::clone(&telemetry)).unwrap();
+
+    // 1. Paquete multi-bloque discontinuo: incrementa `discontinuities` exactamente en 1.
+    let mut raw_multi = Vec::new();
+    for f in 0..5_usize {
+        let s = (f as f32) * 0.1;
+        raw_multi.extend_from_slice(&s.to_le_bytes());
+        raw_multi.extend_from_slice(&(-s).to_le_bytes());
+    }
+    assert_eq!(
+        processor
+            .process_packet(&raw_multi, 5, false, true)
+            .unwrap(),
+        5
+    );
+    assert_eq!(telemetry.discontinuities(), 1);
+
+    // 2. Paquete discontinuo con 0 frames: incrementa en 1 sin escribir audio.
+    assert_eq!(processor.process_packet(&[], 0, false, true).unwrap(), 0);
+    assert_eq!(telemetry.discontinuities(), 2);
+
+    // 3. Overrun total (capacidad 6, ya hay 5; paquete de 2 -> empuja 1, otro de 2 -> empuja 0):
+    // aun con overrun total, la bandera de discontinuidad se contabiliza.
+    let mut raw_two = Vec::new();
+    for v in [0.5_f32, -0.5, 0.25, -0.25] {
+        raw_two.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(
+        processor.process_packet(&raw_two, 2, false, false).unwrap(),
+        1
+    );
+    assert_eq!(
+        processor.process_packet(&raw_two, 2, false, true).unwrap(),
+        0
+    );
+    assert_eq!(telemetry.discontinuities(), 3);
+    assert!(metrics.overruns() >= 1);
+
+    // 4. Paquete truncado con `is_discontinuity = true`: falla en pre-validacion,
+    // incrementa `errors`, NO empuja frames y NO incrementa `discontinuities`.
+    let mut drain_buf = vec![0.0_f32; 12];
+    assert_eq!(consumer.pop_frames(&mut drain_buf), 6);
+    assert!(processor
+        .process_packet(&[0_u8; 4], 4, false, true)
+        .is_err());
+    assert_eq!(telemetry.discontinuities(), 3);
+    assert_eq!(telemetry.errors(), 1);
+    assert_eq!(consumer.available_frames(), 0);
+}
+
+#[test]
+fn concurrent_discontinuity_is_visible_after_spsc_acquire() {
+    use std::thread;
+
+    let layout = SampleLayout::new(AudioSampleFormat::F32, 2, 32, 32, 8).unwrap();
+    let total_packets = 200_usize;
+    let marker = 999.0_f32;
+
+    for iter in 0..40_usize {
+        let disc_packet_idx = (iter * 7 + 3) % total_packets;
+        let (producer, mut consumer, _metrics) = audio_ring_buffer(4096, 2).unwrap();
+        let telemetry = Arc::new(AtomicCaptureTelemetry::new());
+        let prod_tel = Arc::clone(&telemetry);
+        let cons_tel = Arc::clone(&telemetry);
+
+        let mut processor = CapturePacketProcessor::new(layout, 16, producer, prod_tel).unwrap();
+
+        let prod_handle = thread::spawn(move || {
+            let mut raw = [0_u8; 16 * 8];
+            for pkt in 0..total_packets {
+                let is_disc = pkt == disc_packet_idx;
+                let sample = if is_disc { marker } else { pkt as f32 };
+                for f in 0..16 {
+                    let off = f * 8;
+                    raw[off..off + 4].copy_from_slice(&sample.to_le_bytes());
+                    raw[off + 4..off + 8].copy_from_slice(&(-sample).to_le_bytes());
+                }
+                let pushed = processor.process_packet(&raw, 16, false, is_disc).unwrap();
+                assert_eq!(pushed, 16);
+                if pkt % 8 == 0 {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut frames_seen = 0_usize;
+        let expected_frames = total_packets * 16;
+        let mut buf = [0.0_f32; 16 * 2];
+        while frames_seen < expected_frames {
+            // Contrato obligatorio C1 -> C2: adquirir frames de SPSC_in ANTES de leer discontinuities().
+            if consumer.available_frames() < 16 {
+                thread::yield_now();
+                continue;
+            }
+            let read = consumer.pop_frames(&mut buf);
+            assert_eq!(read, 16);
+            let disc_count = cons_tel.discontinuities();
+            if (buf[0] - marker).abs() < 1e-4 {
+                assert!(
+                    disc_count >= 1,
+                    "iter={iter}: frame discontinuo leido antes de observar discontinuities"
+                );
+            }
+            frames_seen += read;
+        }
+        prod_handle.join().unwrap();
+        assert_eq!(telemetry.discontinuities(), 1);
+    }
+}
+
+#[test]
+fn capture_engine_start_keeps_compatibility_and_atomic_accessors() {
+    let (producer, _consumer, _metrics) = audio_ring_buffer(256, 2).unwrap();
+    let mut engine = CaptureEngine::start(
+        CaptureConfig {
+            endpoint_id: "{nonexistent-artisdash-compat-test}".to_string(),
+            mode: CaptureMode::EndpointLoopback,
+            buffer_duration_ms: 60,
+            wait_timeout_ms: 50,
+        },
+        producer,
+        None,
+    )
+    .unwrap();
+
+    let handle = engine.telemetry_handle();
+    std::thread::sleep(Duration::from_millis(120));
+    engine.stop();
+    let state = engine.state();
+    assert_eq!(state, handle.state());
+    assert_eq!(engine.discontinuities_atomic(), handle.discontinuities());
+    assert!(matches!(
+        state,
+        CaptureState::Stopped | CaptureState::Disconnected | CaptureState::Faulted
+    ));
+}

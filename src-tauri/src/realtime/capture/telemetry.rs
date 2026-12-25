@@ -111,11 +111,31 @@ impl AtomicCaptureTelemetry {
     }
 
     #[inline]
+    pub fn record_discontinuity(&self) {
+        // `Release` para publicar la discontinuidad antes de los frames empujados en `rtrb`
+        // (y tambien en discontinuidades sin frames). Ver contrato en `discontinuities()`.
+        self.discontinuities.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
     pub fn record_packet(
         &self,
         frames_pushed: usize,
         is_silent: bool,
         is_discontinuity: bool,
+        non_finite_sanitized: u64,
+    ) {
+        if is_discontinuity {
+            self.record_discontinuity();
+        }
+        self.record_packet_counters(frames_pushed, is_silent, non_finite_sanitized);
+    }
+
+    #[inline]
+    fn record_packet_counters(
+        &self,
+        frames_pushed: usize,
+        is_silent: bool,
         non_finite_sanitized: u64,
     ) {
         self.packets_received.fetch_add(1, Ordering::Relaxed);
@@ -124,13 +144,65 @@ impl AtomicCaptureTelemetry {
         if is_silent {
             self.silent_packets.fetch_add(1, Ordering::Relaxed);
         }
-        if is_discontinuity {
-            self.discontinuities.fetch_add(1, Ordering::Relaxed);
-        }
         if non_finite_sanitized > 0 {
             self.non_finite_sanitized
                 .fetch_add(non_finite_sanitized, Ordering::Relaxed);
         }
+    }
+
+    #[inline]
+    pub fn frames_captured(&self) -> u64 {
+        self.frames_captured.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn packets_received(&self) -> u64 {
+        self.packets_received.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn silent_packets(&self) -> u64 {
+        self.silent_packets.load(Ordering::Relaxed)
+    }
+
+    /// Contador atomico lock-free de discontinuidades (`Ordering::Acquire`).
+    ///
+    /// Contrato obligatorio para el consumidor de `SPSC_in`:
+    /// 1. Primero adquirir/comprobar frames en `rtrb` (`available_frames()` / `pop_frames()`,
+    ///    que ejecuta `tail.load(Acquire)` sincronizandose con `commit_all()` `Release`).
+    /// 2. Despues leer `discontinuities()` (`Acquire`).
+    ///
+    /// Como `CapturePacketProcessor` ejecuta `discontinuities.fetch_add(1, Release)` antes
+    /// de `producer.push_frames(...)`, por transitividad es imposible leer frames de un
+    /// paquete discontinuo sin observar ya el incremento de este contador.
+    #[inline]
+    pub fn discontinuities(&self) -> u64 {
+        self.discontinuities.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn timeouts(&self) -> u64 {
+        self.timeouts.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn non_finite_sanitized(&self) -> u64 {
+        self.non_finite_sanitized.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn channels(&self) -> usize {
+        self.channels.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -245,13 +317,16 @@ impl CapturePacketProcessor {
             return Ok(0);
         }
         if frames == 0 {
-            self.telemetry
-                .record_packet(0, is_silent, is_discontinuity, 0);
+            if is_discontinuity {
+                self.telemetry.record_discontinuity();
+            }
+            self.telemetry.record_packet_counters(0, is_silent, 0);
             return Ok(0);
         }
 
-        // Pre-validar el paquete completo antes del bucle para evitar pushes parciales
-        // si un paquete multi-bloque viene truncado o provoca overflow.
+        // Pre-validar el paquete completo antes de incrementar discontinuidades o
+        // empujar frames, evitando pushes parciales y falsas discontinuidades si un
+        // paquete multi-bloque viene truncado o provoca overflow.
         if !is_silent {
             let total_bytes = frames.checked_mul(self.layout.block_align).ok_or_else(|| {
                 self.telemetry.record_error_count();
@@ -274,6 +349,12 @@ impl CapturePacketProcessor {
                     ),
                 ));
             }
+        }
+
+        // Publicar discontinuidad UNA sola vez por paquete y ANTES de `push_frames()`
+        // para establecer la relacion happens-before `P1 -> P2 -> C1 -> C2` con `rtrb`.
+        if is_discontinuity {
+            self.telemetry.record_discontinuity();
         }
 
         let mut remaining = frames;
@@ -335,7 +416,7 @@ impl CapturePacketProcessor {
         }
 
         self.telemetry
-            .record_packet(total_pushed, is_silent, is_discontinuity, total_non_finite);
+            .record_packet_counters(total_pushed, is_silent, total_non_finite);
         Ok(total_pushed)
     }
 

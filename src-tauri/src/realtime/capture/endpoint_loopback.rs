@@ -1,3 +1,4 @@
+use crate::realtime::capture::capture_thread::DrainSummary;
 use crate::realtime::capture::errors::{CaptureError, CaptureErrorKind};
 use crate::realtime::capture::format_conversion::SampleLayout;
 use crate::realtime::capture::telemetry::CapturePacketProcessor;
@@ -125,11 +126,11 @@ impl EndpointLoopbackCapture {
     }
 
     /// Drena paquetes disponibles hacia `processor` sin asignar memoria ni bloquear el apagado.
-    pub fn drain_packets(
+    pub(crate) fn drain_packets(
         &self,
         processor: &mut CapturePacketProcessor,
         stop_flag: &AtomicBool,
-    ) -> Result<usize, CaptureError> {
+    ) -> Result<DrainSummary, (DrainSummary, CaptureError)> {
         drain_capture_client(
             &self.capture_client,
             self.layout.block_align,
@@ -237,20 +238,28 @@ const MAX_PACKETS_PER_DRAIN: usize = 64;
 ///
 /// Garantiza que cada `GetBuffer` exitoso tenga su `ReleaseBuffer` correspondiente antes de
 /// continuar o retornar error, evitando `AUDCLNT_E_OUT_OF_ORDER`.
+///
+/// Si ocurre un error tras publicar paquetes previos validos, conserva `DrainSummary` en
+/// `Err((summary, err))` para que el hilo de captura notifique al procesador tras fijar el
+/// estado terminal. No ejecuta `SetEvent` dentro del bucle `GetBuffer`/`ReleaseBuffer`.
 pub(crate) fn drain_capture_client(
     capture_client: &IAudioCaptureClient,
     block_align: usize,
     processor: &mut CapturePacketProcessor,
     stop_flag: &AtomicBool,
-) -> Result<usize, CaptureError> {
+) -> Result<DrainSummary, (DrainSummary, CaptureError)> {
     let silent_flag = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
     let discont_flag = AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32;
 
-    let mut total_pushed = 0_usize;
+    let mut summary = DrainSummary::default();
     let mut drained_packets = 0_usize;
     // SAFETY: llamada al estado de paquetes del cliente COM valido en este hilo.
-    let mut next_packet = unsafe { capture_client.GetNextPacketSize() }
-        .map_err(|e| map_win_error("IAudioCaptureClient::GetNextPacketSize", &e))?;
+    let mut next_packet = unsafe { capture_client.GetNextPacketSize() }.map_err(|e| {
+        (
+            summary,
+            map_win_error("IAudioCaptureClient::GetNextPacketSize", &e),
+        )
+    })?;
 
     while next_packet > 0 && drained_packets < MAX_PACKETS_PER_DRAIN {
         if stop_flag.load(Ordering::Acquire) {
@@ -264,7 +273,7 @@ pub(crate) fn drain_capture_client(
         unsafe {
             capture_client.GetBuffer(&mut data_ptr, &mut frames_to_read, &mut flags, None, None)
         }
-        .map_err(|e| map_win_error("IAudioCaptureClient::GetBuffer", &e))?;
+        .map_err(|e| (summary, map_win_error("IAudioCaptureClient::GetBuffer", &e)))?;
 
         let is_silent = (flags & silent_flag) != 0;
         let is_discontinuity = (flags & discont_flag) != 0;
@@ -308,16 +317,40 @@ pub(crate) fn drain_capture_client(
         let release_res = unsafe { capture_client.ReleaseBuffer(release_frames) }
             .map_err(|e| map_win_error("IAudioCaptureClient::ReleaseBuffer", &e));
 
-        let pushed = select_drain_outcome(process_result, release_res)?;
-        total_pushed += pushed;
+        if let Err(err) =
+            record_drain_step(&mut summary, is_discontinuity, process_result, release_res)
+        {
+            return Err((summary, err));
+        }
         drained_packets += 1;
 
         // SAFETY: consultar si hay mas paquetes acumulados antes de volver a esperar evento.
-        next_packet = unsafe { capture_client.GetNextPacketSize() }
-            .map_err(|e| map_win_error("IAudioCaptureClient::GetNextPacketSize", &e))?;
+        next_packet = unsafe { capture_client.GetNextPacketSize() }.map_err(|e| {
+            (
+                summary,
+                map_win_error("IAudioCaptureClient::GetNextPacketSize", &e),
+            )
+        })?;
     }
 
-    Ok(total_pushed)
+    Ok(summary)
+}
+
+/// Actualiza `summary` con los frames/discontinuidad ya aceptados por `SPSC_in` antes
+/// de combinar `process_result` con `release_res`, evitando perder esa contabilidad si
+/// `ReleaseBuffer` falla despues de `process_packet() == Ok(pushed)`.
+pub(crate) fn record_drain_step(
+    summary: &mut DrainSummary,
+    is_discontinuity: bool,
+    process_result: Result<usize, CaptureError>,
+    release_res: Result<(), CaptureError>,
+) -> Result<(), CaptureError> {
+    if let Some(pushed) = process_result.as_ref().ok().copied() {
+        summary.pushed_frames += pushed;
+        summary.saw_discontinuity |= is_discontinuity;
+    }
+    select_drain_outcome(process_result, release_res)?;
+    Ok(())
 }
 
 /// Combina el resultado de procesamiento y `ReleaseBuffer`.
@@ -343,11 +376,79 @@ pub(crate) fn map_win_error(operation: &str, err: &WinError) -> CaptureError {
 
 #[cfg(test)]
 mod tests {
-    use super::select_drain_outcome;
+    use super::{record_drain_step, select_drain_outcome};
+    use crate::realtime::capture::capture_thread::DrainSummary;
     use crate::realtime::capture::errors::{
         CaptureError, CaptureErrorKind, HRESULT_AUDCLNT_E_DEVICE_INVALIDATED,
         HRESULT_AUDCLNT_E_OUT_OF_ORDER,
     };
+
+    #[test]
+    fn record_drain_step_preserves_pushed_frames_when_release_buffer_fails() {
+        let mut summary = DrainSummary::default();
+        let disc_err = CaptureError::from_hresult(
+            "IAudioCaptureClient::ReleaseBuffer",
+            HRESULT_AUDCLNT_E_DEVICE_INVALIDATED,
+            "",
+        );
+        let ooo_err = CaptureError::from_hresult(
+            "IAudioCaptureClient::ReleaseBuffer",
+            HRESULT_AUDCLNT_E_OUT_OF_ORDER,
+            "",
+        );
+        let proc_err = CaptureError::new(
+            CaptureErrorKind::BufferError,
+            "process_packet",
+            None,
+            "error de conversion simulado",
+        );
+
+        // Paquete 1 valido: acumula 480 frames sin discontinuidad.
+        assert!(record_drain_step(&mut summary, false, Ok(480), Ok(())).is_ok());
+        assert_eq!(
+            summary,
+            DrainSummary {
+                pushed_frames: 480,
+                saw_discontinuity: false,
+            }
+        );
+
+        // Paquete 2: `process_packet` publico 240 frames con discontinuidad y `ReleaseBuffer` falla.
+        let err =
+            record_drain_step(&mut summary, true, Ok(240), Err(disc_err.clone())).unwrap_err();
+        assert_eq!(err.kind, CaptureErrorKind::DeviceDisconnected);
+        assert_eq!(
+            summary,
+            DrainSummary {
+                pushed_frames: 720,
+                saw_discontinuity: true,
+            }
+        );
+
+        // Paquete sin discontinuidad donde `ReleaseBuffer` devuelve OutOfOrder: conserva frames.
+        let mut s_ooo = DrainSummary::default();
+        let err_ooo = record_drain_step(&mut s_ooo, false, Ok(120), Err(ooo_err)).unwrap_err();
+        assert_eq!(err_ooo.kind, CaptureErrorKind::OutOfOrder);
+        assert_eq!(
+            s_ooo,
+            DrainSummary {
+                pushed_frames: 120,
+                saw_discontinuity: false,
+            }
+        );
+
+        // Si `process_packet` fallo, NO contabiliza frames ni discontinuidad en `summary`.
+        let mut s_err = DrainSummary::default();
+        let err_proc =
+            record_drain_step(&mut s_err, true, Err(proc_err.clone()), Ok(())).unwrap_err();
+        assert_eq!(err_proc.kind, CaptureErrorKind::BufferError);
+        assert_eq!(s_err, DrainSummary::default());
+
+        let err_both =
+            record_drain_step(&mut s_err, true, Err(proc_err), Err(disc_err)).unwrap_err();
+        assert_eq!(err_both.kind, CaptureErrorKind::DeviceDisconnected);
+        assert_eq!(s_err, DrainSummary::default());
+    }
 
     #[test]
     fn select_drain_outcome_prioritizes_disconnect_from_release_buffer() {

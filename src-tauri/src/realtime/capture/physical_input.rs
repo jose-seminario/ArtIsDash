@@ -1,3 +1,4 @@
+use crate::realtime::capture::capture_thread::DrainSummary;
 use crate::realtime::capture::endpoint_loopback::{
     drain_capture_client, initialize_shared_capture, map_win_error,
 };
@@ -120,11 +121,11 @@ impl PhysicalInputCapture {
     }
 
     /// Drena paquetes disponibles hacia `processor` sin asignar memoria ni bloquear el apagado.
-    pub fn drain_packets(
+    pub(crate) fn drain_packets(
         &self,
         processor: &mut CapturePacketProcessor,
         stop_flag: &AtomicBool,
-    ) -> Result<usize, CaptureError> {
+    ) -> Result<DrainSummary, (DrainSummary, CaptureError)> {
         drain_capture_client(
             &self.capture_client,
             self.layout.block_align,

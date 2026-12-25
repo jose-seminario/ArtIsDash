@@ -87,6 +87,43 @@ impl CaptureConfig {
     }
 }
 
+/// Resumen `Copy` de un ciclo de drenado de `IAudioCaptureClient` (cero asignaciones).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DrainSummary {
+    pub(crate) pushed_frames: usize,
+    pub(crate) saw_discontinuity: bool,
+}
+
+/// Determina si debe senalizarse `data_ready` al terminar un lote o al salir por error.
+///
+/// Matriz aprobada (Paso 4 / 6D-2):
+/// - Frames publicados (`pushed_frames > 0`, incluye discontinuidad con frames y overrun parcial): `true`.
+/// - Discontinuidad sin frames o con overrun total (`saw_discontinuity`): `true`.
+/// - Error terminal (`Disconnected` o `Faulted`, con o sin frames previos): `true` (tras `set_state`).
+/// - Overrun total sin discontinuidad ni error, o parada normal sin datos nuevos: `false`.
+#[inline]
+pub(crate) fn should_signal_data_ready(summary: DrainSummary, exit_state: CaptureState) -> bool {
+    summary.pushed_frames > 0
+        || summary.saw_discontinuity
+        || matches!(
+            exit_state,
+            CaptureState::Disconnected | CaptureState::Faulted
+        )
+}
+
+#[cfg(windows)]
+#[inline]
+fn signal_data_ready(
+    data_ready: Option<&win_sync::EventHandle>,
+    telemetry: &AtomicCaptureTelemetry,
+) {
+    if let Some(ev) = data_ready {
+        if !ev.signal() {
+            telemetry.record_error_count();
+        }
+    }
+}
+
 /// Motor propietario del hilo de captura WASAPI (sin renderizado ni ASRC ni DSP).
 ///
 /// Propiedad de hilos:
@@ -115,6 +152,41 @@ impl CaptureEngine {
         producer: AudioRingProducer,
         supervisor_signal: Option<Arc<NotificationSignal>>,
     ) -> Result<Self, CaptureError> {
+        Self::start_impl(
+            config,
+            producer,
+            supervisor_signal,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
+    /// Arranca el hilo de captura conectando un evento `data_ready` (auto-reset) que se
+    /// senaliza como maximo una vez por lote drenado (fuera de `GetBuffer`/`ReleaseBuffer`)
+    /// o una vez al salir por error terminal (despues de publicar `Disconnected`/`Faulted`).
+    #[cfg(windows)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "Paso 4 prepara la API para el worker procesador de Paso 7"
+        )
+    )]
+    pub(crate) fn start_with_data_ready(
+        config: CaptureConfig,
+        producer: AudioRingProducer,
+        supervisor_signal: Option<Arc<NotificationSignal>>,
+        data_ready: Option<Arc<win_sync::EventHandle>>,
+    ) -> Result<Self, CaptureError> {
+        Self::start_impl(config, producer, supervisor_signal, data_ready)
+    }
+
+    fn start_impl(
+        config: CaptureConfig,
+        producer: AudioRingProducer,
+        supervisor_signal: Option<Arc<NotificationSignal>>,
+        #[cfg(windows)] data_ready: Option<Arc<win_sync::EventHandle>>,
+    ) -> Result<Self, CaptureError> {
         config.validate()?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -140,6 +212,7 @@ impl CaptureEngine {
                         producer,
                         worker_stop,
                         ev,
+                        data_ready,
                         worker_telemetry,
                         supervisor_signal,
                     );
@@ -204,9 +277,31 @@ impl CaptureEngine {
         )
     }
 
-    /// Instantanea lock-free de telemetria combinada con metricas SPSC de 6B.
+    /// Devuelve una instantanea serializable de telemetria combinada con metricas SPSC de 6B.
+    ///
+    /// - `telemetry()` / `snapshot()`: pueden adquirir `RwLock` y clonar `String` (`last_error`),
+    ///   por lo que estan destinados al plano de control / UI fuera del camino critico.
+    /// - `telemetry_handle()`, `discontinuities_atomic()` y `state()`: accesores atomicos
+    ///   destinados al consumo sin bloqueos desde el plano realtime.
     pub fn telemetry(&self) -> CaptureTelemetrySnapshot {
         self.telemetry.snapshot(Some(&self.buffer_metrics))
+    }
+
+    /// Clona el `Arc` hacia los contadores atomicos (llamar en configuracion, fuera del hilo RT).
+    pub fn telemetry_handle(&self) -> Arc<AtomicCaptureTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    /// Lectura atomica lock-free (`Acquire`) del contador de discontinuidades.
+    #[inline]
+    pub fn discontinuities_atomic(&self) -> u64 {
+        self.telemetry.discontinuities()
+    }
+
+    /// Lectura atomica lock-free (`Acquire`) del estado de captura.
+    #[inline]
+    pub fn state(&self) -> CaptureState {
+        self.telemetry.state()
     }
 }
 
@@ -217,7 +312,7 @@ impl Drop for CaptureEngine {
 }
 
 #[cfg(windows)]
-mod win_sync {
+pub(crate) mod win_sync {
     use crate::realtime::capture::errors::CaptureError;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{CreateEventW, SetEvent};
@@ -263,9 +358,10 @@ mod win_sync {
             self.0
         }
 
-        pub(crate) fn signal(&self) {
+        pub(crate) fn signal(&self) -> bool {
             // SAFETY: `self.0` es un handle kernel Event valido mientras exista `self`.
-            let _ = unsafe { SetEvent(self.0) };
+            // No bloquea al emisor ni hace panic si el kernel reporta fallo.
+            unsafe { SetEvent(self.0) }.is_ok()
         }
     }
 
@@ -333,7 +429,7 @@ impl ActiveCaptureSession {
         &self,
         processor: &mut crate::realtime::capture::telemetry::CapturePacketProcessor,
         stop_flag: &AtomicBool,
-    ) -> Result<usize, CaptureError> {
+    ) -> Result<DrainSummary, (DrainSummary, CaptureError)> {
         match self {
             Self::Loopback(s) => s.drain_packets(processor, stop_flag),
             Self::Physical(s) => s.drain_packets(processor, stop_flag),
@@ -347,6 +443,7 @@ fn run_capture_windows(
     producer: AudioRingProducer,
     stop_flag: Arc<AtomicBool>,
     stop_event: Arc<win_sync::EventHandle>,
+    data_ready: Option<Arc<win_sync::EventHandle>>,
     telemetry: Arc<AtomicCaptureTelemetry>,
     supervisor_signal: Option<Arc<NotificationSignal>>,
 ) {
@@ -368,6 +465,7 @@ fn run_capture_windows(
         Err(e) => {
             fail_before_loop(
                 &telemetry,
+                data_ready.as_deref(),
                 CaptureError::new(
                     CaptureErrorKind::InitializationFailed,
                     "ComApartmentGuard::init_mta",
@@ -383,7 +481,7 @@ fn run_capture_windows(
     let audio_event = match win_sync::EventHandle::new_auto_reset() {
         Ok(ev) => ev,
         Err(e) => {
-            fail_before_loop(&telemetry, e);
+            fail_before_loop(&telemetry, data_ready.as_deref(), e);
             return;
         }
     };
@@ -394,6 +492,7 @@ fn run_capture_windows(
         Err(e) => {
             fail_before_loop(
                 &telemetry,
+                data_ready.as_deref(),
                 CaptureError::new(
                     CaptureErrorKind::InitializationFailed,
                     "create_enumerator",
@@ -429,7 +528,7 @@ fn run_capture_windows(
                     sig.mark_dirty(FLAG_STATE_CHANGED);
                 }
             }
-            fail_before_loop(&telemetry, err);
+            fail_before_loop(&telemetry, data_ready.as_deref(), err);
             return;
         }
     };
@@ -449,6 +548,7 @@ fn run_capture_windows(
         None => {
             fail_before_loop(
                 &telemetry,
+                data_ready.as_deref(),
                 CaptureError::new(
                     CaptureErrorKind::InitializationFailed,
                     "CapturePacketProcessor::new",
@@ -466,7 +566,7 @@ fn run_capture_windows(
                 sig.mark_dirty(FLAG_STATE_CHANGED);
             }
         }
-        fail_before_loop(&telemetry, err);
+        fail_before_loop(&telemetry, data_ready.as_deref(), err);
         return;
     }
 
@@ -488,9 +588,22 @@ fn run_capture_windows(
         if wait_res.0 == WAIT_OBJECT_0.0 {
             break;
         } else if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
-            if let Err(err) = session.drain_packets(&mut processor, &stop_flag) {
-                exit_state = handle_loop_error(&telemetry, &supervisor_signal, err);
-                break;
+            match session.drain_packets(&mut processor, &stop_flag) {
+                Ok(summary) => {
+                    if should_signal_data_ready(summary, CaptureState::Capturing) {
+                        signal_data_ready(data_ready.as_deref(), &telemetry);
+                    }
+                }
+                Err((summary, err)) => {
+                    exit_state = handle_loop_error(&telemetry, &supervisor_signal, err);
+                    // Publicar estado terminal ANTES de senalizar `data_ready` para que el
+                    // procesador drene frames pendientes y observe el error sin esperar timeout.
+                    telemetry.set_state(exit_state);
+                    if should_signal_data_ready(summary, exit_state) {
+                        signal_data_ready(data_ready.as_deref(), &telemetry);
+                    }
+                    break;
+                }
             }
         } else if wait_res.0 == WAIT_TIMEOUT.0 {
             telemetry.record_timeout();
@@ -499,9 +612,20 @@ fn run_capture_windows(
             }
             // Drenado preventivo: si un driver antiguo no dispara el evento en loopback,
             // evita perder paquetes pendientes sin bloquear el apagado.
-            if let Err(err) = session.drain_packets(&mut processor, &stop_flag) {
-                exit_state = handle_loop_error(&telemetry, &supervisor_signal, err);
-                break;
+            match session.drain_packets(&mut processor, &stop_flag) {
+                Ok(summary) => {
+                    if should_signal_data_ready(summary, CaptureState::Capturing) {
+                        signal_data_ready(data_ready.as_deref(), &telemetry);
+                    }
+                }
+                Err((summary, err)) => {
+                    exit_state = handle_loop_error(&telemetry, &supervisor_signal, err);
+                    telemetry.set_state(exit_state);
+                    if should_signal_data_ready(summary, exit_state) {
+                        signal_data_ready(data_ready.as_deref(), &telemetry);
+                    }
+                    break;
+                }
             }
         } else if wait_res.0 == WAIT_FAILED.0 {
             let err = CaptureError::new(
@@ -511,6 +635,8 @@ fn run_capture_windows(
                 "WAIT_FAILED esperando evento de captura",
             );
             exit_state = handle_loop_error(&telemetry, &supervisor_signal, err);
+            telemetry.set_state(exit_state);
+            signal_data_ready(data_ready.as_deref(), &telemetry);
             break;
         }
     }
@@ -525,7 +651,11 @@ fn run_capture_windows(
 }
 
 #[cfg(windows)]
-fn fail_before_loop(telemetry: &AtomicCaptureTelemetry, err: CaptureError) {
+fn fail_before_loop(
+    telemetry: &AtomicCaptureTelemetry,
+    data_ready: Option<&win_sync::EventHandle>,
+    err: CaptureError,
+) {
     let target = if err.is_disconnect() {
         CaptureState::Disconnected
     } else {
@@ -534,6 +664,7 @@ fn fail_before_loop(telemetry: &AtomicCaptureTelemetry, err: CaptureError) {
     telemetry.record_error_count();
     telemetry.set_last_error(Some(err.to_string()));
     telemetry.set_state(target);
+    signal_data_ready(data_ready, telemetry);
 }
 
 #[cfg(windows)]
@@ -552,5 +683,172 @@ fn handle_loop_error(
         CaptureState::Disconnected
     } else {
         CaptureState::Faulted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{should_signal_data_ready, CaptureState, DrainSummary};
+
+    #[test]
+    fn drain_summary_and_signal_policy_matrix() {
+        // 1. Frames publicados correctamente.
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 480,
+                saw_discontinuity: false,
+            },
+            CaptureState::Capturing
+        ));
+
+        // 2. Discontinuidad con frames publicados.
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 480,
+                saw_discontinuity: true,
+            },
+            CaptureState::Capturing
+        ));
+
+        // 3. Discontinuidad con cero frames (o con overrun total + discontinuidad).
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 0,
+                saw_discontinuity: true,
+            },
+            CaptureState::Capturing
+        ));
+
+        // 4. Overrun parcial (0 < pushed < requested).
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 120,
+                saw_discontinuity: false,
+            },
+            CaptureState::Capturing
+        ));
+
+        // 5. Overrun total sin discontinuidad ni error -> NO despertar innecesariamente.
+        assert!(!should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 0,
+                saw_discontinuity: false,
+            },
+            CaptureState::Capturing
+        ));
+
+        // 6. Error despues de publicar frames (Disconnected y Faulted).
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 240,
+                saw_discontinuity: false,
+            },
+            CaptureState::Disconnected
+        ));
+        assert!(should_signal_data_ready(
+            DrainSummary {
+                pushed_frames: 240,
+                saw_discontinuity: false,
+            },
+            CaptureState::Faulted
+        ));
+
+        // 7. Desconexion o fallo sin frames publicados -> despertar para salir del timeout.
+        assert!(should_signal_data_ready(
+            DrainSummary::default(),
+            CaptureState::Disconnected
+        ));
+        assert!(should_signal_data_ready(
+            DrainSummary::default(),
+            CaptureState::Faulted
+        ));
+
+        // 8. Parada normal sin frames ni discontinuidades nuevas -> NO senalizar data_ready.
+        assert!(!should_signal_data_ready(
+            DrainSummary::default(),
+            CaptureState::Stopped
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn event_handle_auto_reset_coalesces_prioritizes_stop_and_survives_drop() {
+        use super::win_sync::EventHandle;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
+
+        let data_ready = Arc::new(EventHandle::new_auto_reset().unwrap());
+        let stop_event = Arc::new(EventHandle::new_manual_reset(false).unwrap());
+
+        // Inicialmente no senalizado -> WAIT_TIMEOUT.
+        let r0 = unsafe { WaitForSingleObject(data_ready.raw(), 10) };
+        assert_eq!(r0.0, WAIT_TIMEOUT.0);
+
+        // Multiples signal() antes de esperar se coalescen en un unico despertar.
+        assert!(data_ready.signal());
+        assert!(data_ready.signal());
+        assert!(data_ready.signal());
+        let r1 = unsafe { WaitForSingleObject(data_ready.raw(), 100) };
+        assert_eq!(r1.0, WAIT_OBJECT_0.0);
+        // Al ser auto-reset, la segunda espera expira sin necesitar ResetEvent.
+        let r2 = unsafe { WaitForSingleObject(data_ready.raw(), 15) };
+        assert_eq!(r2.0, WAIT_TIMEOUT.0);
+
+        // stop_event en indice 0 tiene prioridad cuando ambos estan senalizados.
+        assert!(data_ready.signal());
+        assert!(stop_event.signal());
+        let handles = [stop_event.raw(), data_ready.raw()];
+        let r_prio = unsafe { WaitForMultipleObjects(&handles, false, 100) };
+        assert_eq!(r_prio.0, WAIT_OBJECT_0.0);
+
+        // Clonar Arc, soltar referencia del consumidor y seguir senalizando desde otro hilo:
+        // no debe fallar ni producir use-after-close.
+        let producer_ref = Arc::clone(&data_ready);
+        drop(data_ready);
+        let t = std::thread::spawn(move || {
+            for _ in 0..8 {
+                assert!(producer_ref.signal());
+            }
+        });
+        t.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_with_data_ready_signals_terminal_state_on_open_failure() {
+        use super::win_sync::EventHandle;
+        use super::{CaptureConfig, CaptureEngine, CaptureMode};
+        use crate::realtime::buffer::audio_ring_buffer;
+        use std::sync::Arc;
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+
+        let data_ready = Arc::new(EventHandle::new_auto_reset().unwrap());
+        let (producer, _consumer, _metrics) = audio_ring_buffer(256, 2).unwrap();
+        let mut engine = CaptureEngine::start_with_data_ready(
+            CaptureConfig {
+                endpoint_id: "{nonexistent-artisdash-step4-test}".to_string(),
+                mode: CaptureMode::EndpointLoopback,
+                buffer_duration_ms: 60,
+                wait_timeout_ms: 50,
+            },
+            producer,
+            None,
+            Some(Arc::clone(&data_ready)),
+        )
+        .unwrap();
+
+        let wait_res = unsafe { WaitForSingleObject(data_ready.raw(), 2_000) };
+        assert_eq!(wait_res.0, WAIT_OBJECT_0.0);
+        // Al despertar, el estado terminal ya fue publicado con Release.
+        let state_on_wake = engine.state();
+        assert!(matches!(
+            state_on_wake,
+            CaptureState::Disconnected | CaptureState::Faulted
+        ));
+        assert_eq!(engine.discontinuities_atomic(), 0);
+        assert!(engine.telemetry_handle().errors() >= 1);
+        engine.stop();
     }
 }
